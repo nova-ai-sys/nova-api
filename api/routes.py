@@ -82,6 +82,11 @@ def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None
     every earlier message as soon as a session is reloaded from disk.
     """
     for msg in reversed(state.get("messages", [])):
+        if isinstance(msg, HumanMessage):
+            # This turn wrote no answer (stopped or failed before any text):
+            # the reply above the question belongs to an earlier turn and
+            # keeps its own figures.
+            return
         if isinstance(msg, AIMessage) and _content_to_text(msg.content):
             stats: dict = {}
             if state.get("token_usage"):

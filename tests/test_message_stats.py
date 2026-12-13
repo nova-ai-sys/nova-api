@@ -51,6 +51,19 @@ def test_stamp_skips_tool_call_shells():
     assert _STATS_KEY not in state["messages"][1].additional_kwargs
 
 
+def test_stamp_leaves_an_earlier_turn_alone_when_this_one_wrote_nothing():
+    """A stopped or failed turn must not overwrite the previous reply's stats."""
+    earlier = AIMessage(content="respuesta")
+    earlier.additional_kwargs[_STATS_KEY] = {"elapsed_seconds": 21.1}
+    state = {
+        "messages": [HumanMessage(content="hola"), earlier, HumanMessage(content="otra")],
+        "token_usage": {"total_tokens": 5},
+    }
+    _stamp_last_ai_message(state, elapsed=1.6)
+
+    assert earlier.additional_kwargs[_STATS_KEY] == {"elapsed_seconds": 21.1}
+
+
 def test_stats_survive_a_serialization_round_trip():
     """Reloading a session from disk is exactly this round trip."""
     original = _stamped_state()["messages"][-1]
