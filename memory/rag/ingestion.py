@@ -77,30 +77,28 @@ class DocumentIngestionPipeline:
             # Save file to uploads directory
             dest_path = self._save_upload(file_path, doc_id, file_type)
 
-            # Extract text
-            text = self._extract_text(dest_path, file_type)
-            if not text.strip():
+            # Extract text, page by page where the format has pages, and chunk
+            # each page on its own so every chunk can be cited by page.
+            pages = self._extract_pages(dest_path, file_type)
+            if not any(text.strip() for _, text in pages):
                 raise ValueError("No text content extracted from document")
 
-            # Chunk text
-            chunks = self._chunk_text(text)
-            logger.info(
-                "document chunked",
-                doc_id=doc_id,
-                chunks=len(chunks),
-            )
-
-            # Generate chunk IDs and metadata
+            chunks: list[str] = []
+            metadatas: list[dict] = []
+            for page, text in pages:
+                for piece in self._chunk_text(text):
+                    meta = {
+                        "document_id": doc_id,
+                        "document_name": original_name,
+                        "chunk_index": len(chunks),
+                        "file_type": file_type,
+                    }
+                    if page is not None:
+                        meta["page"] = page
+                    chunks.append(piece)
+                    metadatas.append(meta)
+            logger.info("document chunked", doc_id=doc_id, chunks=len(chunks))
             chunk_ids = [f"{doc_id}_chunk_{i}" for i in range(len(chunks))]
-            metadatas = [
-                {
-                    "document_id": doc_id,
-                    "document_name": original_name,
-                    "chunk_index": i,
-                    "file_type": file_type,
-                }
-                for i in range(len(chunks))
-            ]
 
             # Add to vector store
             await self._store.add_documents(chunks, metadatas, chunk_ids)
@@ -129,25 +127,16 @@ class DocumentIngestionPipeline:
         shutil.copy2(src_path, dest)
         return str(dest)
 
-    def _extract_text(self, file_path: str, file_type: str) -> str:
-        """Extract text content from a file."""
+    def _extract_pages(self, file_path: str, file_type: str) -> list[tuple[int | None, str]]:
+        """Extract text as ``(page_number, text)`` pairs; page is None without pages."""
         if file_type == "pdf":
-            return self._extract_pdf(file_path)
-        elif file_type in ("txt", "md"):
-            return Path(file_path).read_text(encoding="utf-8", errors="replace")
-        else:
-            raise ValueError(f"Unsupported file type: {file_type}")
+            import pymupdf
 
-    @staticmethod
-    def _extract_pdf(file_path: str) -> str:
-        """Extract text from a PDF using PyMuPDF."""
-        import pymupdf  # noqa: F401
-
-        text_parts: list[str] = []
-        with pymupdf.open(file_path) as doc:
-            for page in doc:
-                text_parts.append(page.get_text())
-        return "\n".join(text_parts)
+            with pymupdf.open(file_path) as doc:
+                return [(n, page.get_text()) for n, page in enumerate(doc, start=1)]
+        if file_type in ("txt", "md"):
+            return [(None, Path(file_path).read_text(encoding="utf-8", errors="replace"))]
+        raise ValueError(f"Unsupported file type: {file_type}")
 
     def _chunk_text(self, text: str) -> list[str]:
         """Split text into overlapping chunks."""
