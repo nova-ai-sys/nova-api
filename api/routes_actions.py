@@ -72,7 +72,16 @@ def _note_in_session(action: dict) -> None:
         text = f"Cancelled: the user did not confirm {action['tool']}; nothing was done."
     else:
         text = f"Failed: {action['tool']} was confirmed but did not succeed: {action['result']}"
-    session.setdefault("messages", []).append(AIMessage(content=text))
+    # The text above is for the model. The interface shows the user this
+    # instead, in their language.
+    note = {
+        "kind": kind or "action",
+        "status": action["status"],
+        "name": action["args"].get("name") or label or "",
+    }
+    session.setdefault("messages", []).append(
+        AIMessage(content=text, additional_kwargs={routes._NOTE_KEY: note})
+    )
     routes._persist_session(session_id, session)
 
 

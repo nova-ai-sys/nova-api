@@ -73,6 +73,9 @@ class ChatMessage(BaseModel):
     elapsed_seconds: Optional[float] = None
     #: The orchestrator plan that produced this reply, if it was orchestrated.
     plan: List[A2ATaskState] = Field(default_factory=list)
+    #: Set on a message NOVA wrote itself to record the outcome of a card
+    #: (``kind``, ``status``, ``name``): the interface words it for the user.
+    note: Optional[Dict[str, Any]] = None
     #: Identifier of the orchestrated turn behind this reply, for correlating
     #: it with the logs and events that run emitted.
     run_id: Optional[str] = None

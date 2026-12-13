@@ -78,6 +78,12 @@ _STATS_KEY = "nova_stats"
 #: this every earlier reply loses its diagram the moment the page is reloaded.
 _RUN_KEY = "nova_run"
 
+#: Key under which a message written by NOVA itself, not by the model, says what
+#: it records (the outcome of a card: kind, status and the thing's name). The
+#: text of such a message is worded for the model; the interface reads this
+#: instead and says it to the user in their own language.
+_NOTE_KEY = "nova_note"
+
 
 def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None:
     """Attach this turn's stats and orchestration run to its final message.
@@ -129,6 +135,9 @@ def _serialize_message(msg) -> dict | None:
         run = (msg.additional_kwargs or {}).get(_RUN_KEY)
         if run:
             data["run"] = run
+        note = (msg.additional_kwargs or {}).get(_NOTE_KEY)
+        if note:
+            data["note"] = note
         return data
     if isinstance(msg, ToolMessage):
         return {
@@ -155,6 +164,8 @@ def _deserialize_message(data: dict):
             msg.additional_kwargs[_STATS_KEY] = data["stats"]
         if data.get("run"):
             msg.additional_kwargs[_RUN_KEY] = data["run"]
+        if data.get("note"):
+            msg.additional_kwargs[_NOTE_KEY] = data["note"]
         return msg
     if t == "tool":
         return ToolMessage(
@@ -664,6 +675,7 @@ async def get_history(session_id: str) -> HistoryResponse:
                 # back shows each turn's diagram rather than only the last.
                 plan=_build_task_states(run.get("plan") or [], run.get("results") or []),
                 run_id=run.get("run_id") or None,
+                note=(msg.additional_kwargs or {}).get(_NOTE_KEY),
             ))
             pending_tools = []
         elif isinstance(msg, ToolMessage):

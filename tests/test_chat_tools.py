@@ -184,6 +184,9 @@ async def test_cancelling_creates_nothing(manager, client):
     from api import routes
 
     assert "nothing was created" in routes._get_session("chat-1")["messages"][-1].content
+    # The interface is told what happened, so it can say so in the user's language.
+    history = (await client.get("/api/v1/chat/history/chat-1")).json()
+    assert history["messages"][-1]["note"] == {"kind": "automation", "status": "cancelled", "name": "Call Ana"}
 
 
 async def test_a_schedule_that_is_not_understood_asks_again(manager, monkeypatch):
