@@ -14,8 +14,13 @@ class ScheduledTask(BaseModel):
     id: str
     name: str
     prompt: str
-    trigger_type: str  # "cron" or "interval"
+    trigger_type: str  # "cron", "interval" or "date"
     trigger_args: dict[str, Any]
+    #: The plain schedule the user chose (see ``scheduler.schedule``). ``None``
+    #: for tasks created with raw trigger arguments, which still run from those.
+    schedule: Optional[dict[str, Any]] = None
+    #: IANA zone the schedule's times are in; ``None`` means the machine's zone.
+    timezone: Optional[str] = None
     enabled: bool = True
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None

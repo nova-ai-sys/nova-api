@@ -403,15 +403,34 @@ class SystemMetricsResponse(BaseModel):
 
 
 # ── Scheduler schemas ────────────────────────────────────────
+#
+# A task says when it runs with a plain ``schedule`` (what the UI and the chat
+# use) or, as before, with raw APScheduler ``trigger_type``/``trigger_args``.
+# Responses always carry both, plus the schedule in words and the next run.
+
+from pydantic import model_validator  # noqa: E402
+
+from scheduler.schedule import Schedule  # noqa: E402
+
 
 class ScheduledTaskCreate(BaseModel):
     """Request to create a new scheduled task."""
 
     name: str = Field(..., min_length=1, max_length=200, description="Task name")
     prompt: str = Field(..., min_length=1, description="Prompt sent to the NOVA agent")
-    trigger_type: str = Field(..., pattern=r"^(cron|interval)$", description="'cron' or 'interval'")
-    trigger_args: Dict[str, Any] = Field(..., description="APScheduler trigger kwargs")
+    schedule: Optional[Schedule] = Field(None, description="Plain schedule; preferred over the trigger fields")
+    timezone: Optional[str] = Field(
+        None, description="IANA time zone of the schedule; defaults to the machine's zone"
+    )
+    trigger_type: Optional[str] = Field(None, pattern=r"^(cron|interval)$", description="'cron' or 'interval'")
+    trigger_args: Optional[Dict[str, Any]] = Field(None, description="APScheduler trigger kwargs")
     enabled: bool = Field(default=True, description="Whether the task is active")
+
+    @model_validator(mode="after")
+    def _needs_a_when(self) -> "ScheduledTaskCreate":
+        if self.schedule is None and (self.trigger_type is None or self.trigger_args is None):
+            raise ValueError("give a schedule, or both trigger_type and trigger_args")
+        return self
 
 
 class ScheduledTaskUpdate(BaseModel):
@@ -419,6 +438,8 @@ class ScheduledTaskUpdate(BaseModel):
 
     name: Optional[str] = Field(None, min_length=1, max_length=200)
     prompt: Optional[str] = Field(None, min_length=1)
+    schedule: Optional[Schedule] = None
+    timezone: Optional[str] = None
     trigger_type: Optional[str] = Field(None, pattern=r"^(cron|interval)$")
     trigger_args: Optional[Dict[str, Any]] = None
     enabled: Optional[bool] = None
@@ -432,10 +453,19 @@ class ScheduledTaskResponse(BaseModel):
     prompt: str
     trigger_type: str
     trigger_args: Dict[str, Any]
+    #: The plain schedule; ``None`` when old trigger arguments say more than
+    #: a plain schedule can (the UI shows those as a custom schedule).
+    schedule: Optional[Dict[str, Any]] = None
+    #: The schedule in words, e.g. "Every Friday at 09:00".
+    human: str = ""
+    timezone: Optional[str] = None
     enabled: bool = True
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     last_run_at: Optional[str] = None
+    #: Next firing as an ISO date-time; ``None`` when disabled or finished.
+    next_run: Optional[str] = None
+    #: Same value as ``next_run``, under the name older clients read.
     next_run_at: Optional[str] = None
 
 
@@ -455,6 +485,12 @@ class TaskExecutionResponse(BaseModel):
     finished_at: Optional[str] = None
     duration_seconds: Optional[float] = None
     status: str = "running"
+    #: ``True``/``False`` once the run has ended, ``None`` while it is running.
+    succeeded: Optional[bool] = None
+    #: The answer, shortened for a list. ``result_summary`` has the long form.
+    result: Optional[str] = None
+    #: Why it failed, in plain language. ``error`` keeps the raw text.
+    failure_reason: Optional[str] = None
     result_summary: Optional[str] = None
     error: Optional[str] = None
     tokens_used: Optional[int] = None
@@ -465,6 +501,41 @@ class TaskExecutionListResponse(BaseModel):
 
     executions: List[TaskExecutionResponse] = Field(default_factory=list)
     count: int = 0
+
+
+class ScheduleParseRequest(BaseModel):
+    """A sentence to turn into an automation ("every Friday at 9 check the invoices")."""
+
+    text: str = Field(..., min_length=1, max_length=1000)
+    timezone: Optional[str] = Field(None, description="IANA time zone; defaults to the machine's zone")
+    lang: Optional[str] = Field(None, description="'en' or 'es' for the wording; defaults to the sentence's language")
+
+
+class ScheduleParseResponse(BaseModel):
+    """What NOVA understood, for the user to confirm before a task is created."""
+
+    name: str
+    prompt: str
+    schedule: Dict[str, Any]
+    human: str
+
+
+class ScheduleTemplate(BaseModel):
+    """A ready-made automation the user can start from."""
+
+    id: str
+    name: str
+    prompt: str
+    schedule: Dict[str, Any]
+    human: str
+    #: The connection it needs ("google", "microsoft"), or ``None``.
+    requires: Optional[str] = None
+
+
+class ScheduleTemplateListResponse(BaseModel):
+    """The built-in automation templates."""
+
+    templates: List[ScheduleTemplate] = Field(default_factory=list)
 
 
 # ── GitHub Roadmap ──────────────────────────────────────

@@ -1121,26 +1121,46 @@ async def _enter_project(session_id: str, project_id: str | None) -> None:
 
 
 # ── Scheduler API routes ───────────────────────────────────────────
+#
+# The user never writes cron. A task's "when" is a plain ``schedule`` chosen in
+# the picker, taken from a template, or read out of a sentence by
+# ``/scheduler/parse``; the old trigger fields still work for existing clients.
+# ``lang`` (en/es) only chooses the wording of ``human`` and failure reasons.
+
+from api.schemas import (  # noqa: E402  (kept with the section that uses them)
+    ScheduleParseRequest,
+    ScheduleParseResponse,
+    ScheduleTemplateListResponse,
+)
 
 
-def _task_to_response(task) -> ScheduledTaskResponse:
+def _task_to_response(task, lang: str = "en") -> ScheduledTaskResponse:
     """Convert a ScheduledTask model to a ScheduledTaskResponse."""
+    from scheduler import get_scheduler
+
+    when = get_scheduler().describe_task(task, lang)
     return ScheduledTaskResponse(
         id=task.id,
         name=task.name,
         prompt=task.prompt,
         trigger_type=task.trigger_type,
         trigger_args=task.trigger_args,
+        schedule=when["schedule"],
+        human=when["human"],
+        timezone=when["timezone"],
         enabled=task.enabled,
         created_at=task.created_at.isoformat() if task.created_at else None,
         updated_at=task.updated_at.isoformat() if task.updated_at else None,
         last_run_at=task.last_run_at.isoformat() if task.last_run_at else None,
-        next_run_at=task.next_run_at.isoformat() if task.next_run_at else None,
+        next_run=when["next_run"],
+        next_run_at=when["next_run"],
     )
 
 
-def _execution_to_response(exe) -> TaskExecutionResponse:
+def _execution_to_response(exe, lang: str = "en") -> TaskExecutionResponse:
     """Convert a TaskExecution model to a TaskExecutionResponse."""
+    from scheduler.history import describe_execution
+
     return TaskExecutionResponse(
         id=exe.id,
         task_id=exe.task_id,
@@ -1151,18 +1171,44 @@ def _execution_to_response(exe) -> TaskExecutionResponse:
         result_summary=exe.result_summary,
         error=exe.error,
         tokens_used=exe.tokens_used,
+        **describe_execution(exe.status, exe.result_summary, exe.error, lang),
     )
 
 
+@router.get("/scheduler/templates", response_model=ScheduleTemplateListResponse)
+async def list_schedule_templates(lang: str = Query(default="en")) -> ScheduleTemplateListResponse:
+    """Ready-made automations to start from. Nothing is created here."""
+    from scheduler.templates import list_templates
+
+    return ScheduleTemplateListResponse(templates=list_templates(lang))
+
+
+@router.post("/scheduler/parse", response_model=ScheduleParseResponse)
+async def parse_schedule_text(body: ScheduleParseRequest) -> ScheduleParseResponse:
+    """Read a name, a prompt and a schedule out of a sentence.
+
+    Does not create the task: the UI shows the result and the user confirms.
+    """
+    from scheduler.interpret import InterpretError, interpret
+    from scheduler.schedule import ScheduleError
+
+    try:
+        return ScheduleParseResponse(**await interpret(body.text, body.timezone, body.lang))
+    except InterpretError as exc:
+        raise HTTPException(status_code=422, detail=exc.message) from None
+    except ScheduleError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
 @router.get("/scheduler/tasks", response_model=ScheduledTaskListResponse)
-async def list_scheduled_tasks() -> ScheduledTaskListResponse:
+async def list_scheduled_tasks(lang: str = Query(default="en")) -> ScheduledTaskListResponse:
     """List all scheduled tasks."""
     try:
         from scheduler import get_scheduler
 
         tasks = await get_scheduler().list_tasks()
         return ScheduledTaskListResponse(
-            tasks=[_task_to_response(t) for t in tasks],
+            tasks=[_task_to_response(t, lang) for t in tasks],
             count=len(tasks),
         )
     except Exception as e:
@@ -1171,8 +1217,12 @@ async def list_scheduled_tasks() -> ScheduledTaskListResponse:
 
 
 @router.post("/scheduler/tasks", response_model=ScheduledTaskResponse, status_code=201)
-async def create_scheduled_task(body: ScheduledTaskCreate) -> ScheduledTaskResponse:
-    """Create a new scheduled task."""
+async def create_scheduled_task(
+    body: ScheduledTaskCreate, lang: str = Query(default="en"),
+) -> ScheduledTaskResponse:
+    """Create a new scheduled task from a schedule (or the old trigger fields)."""
+    from scheduler.schedule import ScheduleError
+
     try:
         from scheduler import get_scheduler
 
@@ -1182,37 +1232,48 @@ async def create_scheduled_task(body: ScheduledTaskCreate) -> ScheduledTaskRespo
             trigger_type=body.trigger_type,
             trigger_args=body.trigger_args,
             enabled=body.enabled,
+            schedule=body.schedule,
+            timezone=body.timezone,
         )
-        return _task_to_response(task)
+        return _task_to_response(task, lang)
+    except ScheduleError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
     except Exception as e:
         logger.warning("failed to create scheduled task", error=str(e))
         raise HTTPException(status_code=500, detail=f"Failed to create task: {e}")
 
 
 @router.get("/scheduler/tasks/{task_id}", response_model=ScheduledTaskResponse)
-async def get_scheduled_task(task_id: str) -> ScheduledTaskResponse:
+async def get_scheduled_task(task_id: str, lang: str = Query(default="en")) -> ScheduledTaskResponse:
     """Get a single scheduled task by ID."""
     from scheduler import get_scheduler
 
     task = await get_scheduler().get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Scheduled task not found")
-    return _task_to_response(task)
+    return _task_to_response(task, lang)
 
 
 @router.put("/scheduler/tasks/{task_id}", response_model=ScheduledTaskResponse)
-async def update_scheduled_task(task_id: str, body: ScheduledTaskUpdate) -> ScheduledTaskResponse:
+async def update_scheduled_task(
+    task_id: str, body: ScheduledTaskUpdate, lang: str = Query(default="en"),
+) -> ScheduledTaskResponse:
     """Update a scheduled task (partial update)."""
     from scheduler import get_scheduler
+    from scheduler.schedule import ScheduleError
 
-    fields = body.model_dump(exclude_unset=True)
+    # Fields sent as null mean "leave as it is", like fields not sent at all.
+    fields = body.model_dump(exclude_unset=True, exclude_none=True)
     if not fields:
         raise HTTPException(status_code=400, detail="No fields to update")
 
-    task = await get_scheduler().update_task(task_id, **fields)
+    try:
+        task = await get_scheduler().update_task(task_id, **fields)
+    except ScheduleError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
     if not task:
         raise HTTPException(status_code=404, detail="Scheduled task not found")
-    return _task_to_response(task)
+    return _task_to_response(task, lang)
 
 
 @router.delete("/scheduler/tasks/{task_id}")
@@ -1232,8 +1293,9 @@ async def get_task_execution_logs(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     status: str | None = Query(default=None),
+    lang: str = Query(default="en"),
 ) -> TaskExecutionListResponse:
-    """Get execution logs for a scheduled task."""
+    """A task's run history, newest first: when, whether it worked, what came out."""
     from scheduler import get_scheduler
 
     scheduler = get_scheduler()
@@ -1247,7 +1309,7 @@ async def get_task_execution_logs(
         task_id, limit=limit, offset=offset, status=status,
     )
     return TaskExecutionListResponse(
-        executions=[_execution_to_response(e) for e in executions],
+        executions=[_execution_to_response(e, lang) for e in executions],
         count=len(executions),
     )
 

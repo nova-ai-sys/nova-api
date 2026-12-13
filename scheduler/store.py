@@ -19,7 +19,15 @@ from scheduler.models import ScheduledTask, TaskExecution
 logger = structlog.stdlib.get_logger(__name__)
 
 _DEFAULT_DB_PATH = os.path.join("data", "nova_scheduler.db")
-_db_path: str = os.getenv("SCHEDULER_DB_PATH", _DEFAULT_DB_PATH)
+
+
+def get_db_path() -> str:
+    """Where the database lives, read at call time.
+
+    Read once at import, the path was fixed before the tests (or a settings
+    change) could point it elsewhere, so every test shared the first one's file.
+    """
+    return os.getenv("SCHEDULER_DB_PATH", _DEFAULT_DB_PATH)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS scheduled_tasks (
@@ -32,7 +40,9 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     last_run_at   TIMESTAMP,
-    next_run_at   TIMESTAMP
+    next_run_at   TIMESTAMP,
+    schedule      TEXT,
+    timezone      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_executions (
@@ -49,22 +59,32 @@ CREATE TABLE IF NOT EXISTS task_executions (
 );
 """
 
+# Columns added after the first release. CREATE TABLE IF NOT EXISTS leaves an
+# existing table as it is, so databases from before get them one by one.
+_ADDED_TASK_COLUMNS = {"schedule": "TEXT", "timezone": "TEXT"}
+
 
 class SchedulerStore:
     """Async CRUD for scheduled tasks and execution logs."""
 
     async def init_db(self) -> None:
         """Create tables if they don't exist."""
-        Path(_db_path).parent.mkdir(parents=True, exist_ok=True)
-        async with aiosqlite.connect(_db_path) as db:
+        path = get_db_path()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(path) as db:
             await db.execute("PRAGMA journal_mode=WAL;")
             await db.execute("PRAGMA foreign_keys=ON;")
             await db.executescript(_SCHEMA_SQL)
+            cursor = await db.execute("PRAGMA table_info(scheduled_tasks)")
+            existing = {row[1] for row in await cursor.fetchall()}
+            for column, kind in _ADDED_TASK_COLUMNS.items():
+                if column not in existing:
+                    await db.execute(f"ALTER TABLE scheduled_tasks ADD COLUMN {column} {kind}")
             await db.commit()
-        logger.info("scheduler database initialized", path=_db_path)
+        logger.info("scheduler database initialized", path=path)
 
     async def _get_db(self) -> aiosqlite.Connection:
-        db = await aiosqlite.connect(_db_path)
+        db = await aiosqlite.connect(get_db_path())
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys=ON;")
         return db
@@ -76,10 +96,13 @@ class SchedulerStore:
         try:
             await db.execute(
                 """INSERT INTO scheduled_tasks
-                   (id, name, prompt, trigger_type, trigger_args, enabled)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
+                   (id, name, prompt, trigger_type, trigger_args, enabled,
+                    schedule, timezone)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (task.id, task.name, task.prompt, task.trigger_type,
-                 json.dumps(task.trigger_args), int(task.enabled)),
+                 json.dumps(task.trigger_args), int(task.enabled),
+                 json.dumps(task.schedule) if task.schedule is not None else None,
+                 task.timezone),
             )
             await db.commit()
             return task
@@ -116,6 +139,8 @@ class SchedulerStore:
             for k, v in fields.items():
                 if k == "trigger_args":
                     v = json.dumps(v)
+                elif k == "schedule":
+                    v = json.dumps(v) if v is not None else None
                 elif k == "enabled":
                     v = int(v)
                 sets.append(f"{k} = ?")
@@ -140,6 +165,25 @@ class SchedulerStore:
             )
             await db.commit()
             return cursor.rowcount > 0
+        finally:
+            await db.close()
+
+    async def fail_unfinished_executions(self, reason: str) -> int:
+        """Close runs still marked "running" from a process that is gone.
+
+        Without this a run cut short by closing NOVA stays "running" for ever
+        in the history. Returns how many were closed.
+        """
+        db = await self._get_db()
+        try:
+            cursor = await db.execute(
+                """UPDATE task_executions
+                   SET status = 'error', error = ?, finished_at = ?
+                   WHERE status = 'running'""",
+                (reason, datetime.now().astimezone().isoformat()),
+            )
+            await db.commit()
+            return cursor.rowcount
         finally:
             await db.close()
 
@@ -241,6 +285,8 @@ class SchedulerStore:
             updated_at=_ts(row["updated_at"]),
             last_run_at=_ts(row["last_run_at"]),
             next_run_at=_ts(row["next_run_at"]),
+            schedule=json.loads(row["schedule"]) if row["schedule"] else None,
+            timezone=row["timezone"],
         )
 
     @staticmethod
