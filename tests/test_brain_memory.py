@@ -213,6 +213,20 @@ async def test_the_users_ruling_is_saved_and_outranks_the_data(vault, index):
     assert set(ruling.meta["overrides"]) == {"memories/office.md", "memories/move.md"}
     block = await recall.recall_block("what is the office address?")
     assert block.index("Elm Road is right.") < block.index("12 Oak Street")
+    # Settling it twice changes nothing and is not an error.
+    again = await review.resolve(item["id"], "Something else.")
+    assert again["status"] == "resolved" and "Elm Road" in again["comment"]
+
+
+async def test_a_long_ruling_never_presents_the_rejected_claim_as_the_ruling(vault, index):
+    await _two_addresses(vault, index)
+    await review.check_note("memories/move.md", llm=FakeLLM(_contradiction()))
+    [item] = await review.list_reviews("open")
+    await review.resolve(item["id"], "Elm Road is right. " + "We moved in May after the lease ended. " * 30)
+    [ruling] = [n for n in vault.notes() if n.type is NoteType.RESOLUTION]
+    assert "12 Oak Street" not in ruling.body
+    hits = await index.search("office address", k=10, include_always_on=True)
+    assert all("12 Oak Street" not in h["content"] for h in hits if h["type"] == "resolution")
 
 
 async def test_a_settled_contradiction_is_not_raised_again(vault, index):
@@ -405,7 +419,7 @@ async def test_old_memory_is_moved_into_the_brain_once(vault, tmp_path, monkeypa
     assert await migrate.run() == {}
 
 
-async def test_a_secret_inside_a_document_or_project_instructions_is_not_stored(vault):
+async def test_a_secret_inside_a_document_is_not_stored(vault):
     from brain.scrub import REDACTED
 
     project = await projects.create_project("Keys")
@@ -413,5 +427,27 @@ async def test_a_secret_inside_a_document_or_project_instructions_is_not_stored(
     doc = await documents.add_document(project, "deploy.txt", f"Token: {secret}\nRun at noon.".encode())
     body = vault.read(doc["note_path"]).body
     assert secret not in body and REDACTED in body and "Run at noon." in body
-    projects.set_instructions(project, f"Use {secret} when asked.")
-    assert secret not in projects.get_instructions(project.slug)
+
+
+async def test_scrubbing_is_precise():
+    for text in (
+        "The secret is that she never liked him.",
+        "La clave es practicar cada dia.",
+        "The mountain pass is beautiful in May.",
+        "token = client.fetch_token(url)",
+        "password: required for the portal",
+        "We fly on 3 March.",
+    ):
+        assert scrub(text) == text
+    for text, secret in (
+        ("password hunter2secret", "hunter2secret"),
+        ("my password is: hunter2secret", "hunter2secret"),
+        ("pwd=abc12345", "abc12345"),
+        ("key sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc", "4eC39HqLyjWDarjtT1zdp7dc"),
+        ("postgres://admin:S3cretPass@db.internal/app", "S3cretPass"),
+        ("refresh 1//0gAbCdEfGhIjKlMnOpQrStUvWx", "0gAbCdEfGhIjKlMnOpQrStUvWx"),
+        ("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+        ("Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==", "dXNlcjpwYXNzd29yZDEyMw"),
+    ):
+        assert secret not in scrub(text), text
+

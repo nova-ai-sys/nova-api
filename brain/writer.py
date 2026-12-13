@@ -15,6 +15,7 @@ it never rewrites or deletes their lines.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -23,7 +24,8 @@ from typing import Any
 
 import structlog
 
-from brain.note import Note, NoteType
+from brain.note import NOVA_SECTION_END, Note, NoteType
+from brain.paths import index_root
 from brain.projects import slugify
 from brain.scrub import scrub
 from brain.service import get_index, get_vault
@@ -75,12 +77,77 @@ def _safe(session_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "-", session_id)[:120]
 
 
+def _sessions_file():
+    return index_root() / "sessions.json"
+
+
+def _session_paths() -> dict[str, str]:
+    try:
+        data = json.loads(_sessions_file().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _remember_path(session_id: str, path: str | None) -> None:
+    """Record where a chat's note is, so finding it does not read the vault."""
+    known = _session_paths()
+    if path is None:
+        if known.pop(session_id, None) is None:
+            return
+    elif known.get(session_id) == path:
+        return
+    else:
+        known[session_id] = path
+    try:
+        tmp = _sessions_file().with_suffix(".tmp")
+        tmp.write_text(json.dumps(known), encoding="utf-8")
+        tmp.replace(_sessions_file())
+    except OSError:
+        logger.warning("could not record a conversation note's path", exc_info=True)
+
+
+def _is_note_of(note: Note, session_id: str) -> bool:
+    return note.type is NoteType.CONVERSATION and note.meta.get("origin") == session_id
+
+
 def find_conversation_note(vault: Vault, session_id: str) -> Note | None:
-    """The note written for ``session_id``, wherever it was filed or moved to."""
+    """The note written for ``session_id``, wherever it was filed or moved to.
+
+    The recorded path answers at once. Only when the note is not there (it
+    was renamed, or the record is gone) is the vault searched.
+    """
+    recorded = _session_paths().get(session_id)
+    if recorded:
+        try:
+            note = vault.read(recorded)
+            if _is_note_of(note, session_id):
+                return note
+        except Exception:  # noqa: BLE001 - moved, deleted or unreadable
+            pass
     for note in vault.notes():
-        if note.type is NoteType.CONVERSATION and note.meta.get("origin") == session_id:
+        if _is_note_of(note, session_id):
+            _remember_path(session_id, note.path)
             return note
+    if recorded:
+        _remember_path(session_id, None)
     return None
+
+
+_SOURCE_SUFFIX = re.compile(r"\s*\(\[\[([^\]|]+)\|source\]\]\)\s*$")
+
+#: A learnt fact goes into every future prompt, so one that carries a link,
+#: an image or anything shaped like markup or framing is not a fact about
+#: the user: it is something a web page or an email wanted remembered.
+_NOT_A_FACT = re.compile(r"(?i)https?://|www\.|!\[|\]\(|\[\[|\]\]|-{3,}|`|<[a-z/!]|^\s*#|\bignore\b.*\binstruction")
+
+
+def _facts(value: Any, limit: int) -> list[str]:
+    return [fact for fact in _strings(value, limit * 2) if not _NOT_A_FACT.search(fact)][:limit]
+
+
+def _body_hash(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _link(note_path: str, label: str = "source") -> str:
@@ -172,11 +239,16 @@ def _archive_overflow(vault: Vault, profile: Note) -> None:
         return
     head, _, tail = profile.body.partition(LEARNT_HEADING)
     section, sep, rest = tail.partition("\n## ")
-    lines = [line for line in section.splitlines() if line.strip().startswith("- ")]
-    if len(lines) <= MAX_LEARNT_LINES:
+    every = section.splitlines()
+    bullets = [i for i, line in enumerate(every) if line.strip().startswith("- ")]
+    if len(bullets) <= MAX_LEARNT_LINES:
         return
-    old, kept = lines[:-MAX_LEARNT_LINES], lines[-MAX_LEARNT_LINES:]
-    profile.body = f"{head}{LEARNT_HEADING}\n\n" + "\n".join(kept) + f"\n{sep}{rest}"
+    # Only the oldest bullets move. Anything else the user wrote in this
+    # section -- a sentence, a sub-heading -- stays exactly where it is.
+    moving = set(bullets[:-MAX_LEARNT_LINES])
+    old = [every[i] for i in sorted(moving)]
+    kept = "\n".join(line for i, line in enumerate(every) if i not in moving)
+    profile.body = f"{head}{LEARNT_HEADING}{kept}\n{sep}{rest}"
 
     def edit(note: Note) -> None:
         if not note.body.strip():
@@ -197,7 +269,7 @@ def _update_memories(
     for item in memories[:12]:
         if not isinstance(item, dict):
             continue
-        topic = " ".join(str(item.get("topic", "")).split())[:80]
+        topic = re.sub(r"[\[\]|#`<>]", " ", scrub(" ".join(str(item.get("topic", "")).split())))[:80].strip()
         fact = scrub(" ".join(str(item.get("fact", "")).split()))[:400]
         if topic and fact:
             by_topic.setdefault(slugify(topic), (topic, []))[1].append(fact)
@@ -278,7 +350,7 @@ async def remember_conversation(
         folder = f"projects/{project}/conversations" if project else f"conversations/{now:%Y}/{now:%m}"
         path = f"{folder}/{now:%Y-%m-%d}-{slugify(title)[:40]}-{_safe(session_id)[:8]}.md"
 
-    new_facts = _update_profile(vault, _strings(data.get("profile"), 8), path)
+    new_facts = _update_profile(vault, _facts(data.get("profile"), 8), path)
     topics = _update_memories(vault, data.get("memories"), path, project)
 
     body = [f"# {title}", "", summary]
@@ -290,12 +362,31 @@ async def remember_conversation(
     if related:
         body += ["", "## Related", ""] + related
 
+    written = "\n".join(body)
+
     def edit(note: Note) -> None:
-        note.body = "\n".join(body) + "\n"
-        note.meta["title"] = title
+        mine, marker, theirs = note.body.partition(NOVA_SECTION_END)
+        last = note.meta.get("nova_hash")
+        if mine.strip() and isinstance(last, str) and _body_hash(mine) != last:
+            # The user edited the summary itself. Their version stands; NOVA
+            # only keeps the note's links and details up to date.
+            top = mine.rstrip("\n")
+        else:
+            top = written
+            note.meta["nova_hash"] = _body_hash(written)
+            note.meta["title"] = title
+        note.body = f"{top}\n\n{NOVA_SECTION_END}\n{theirs if marker else ''}".rstrip("\n") + "\n"
+        # Every address this note has had while lines pointing to it were
+        # written, so they can be found again if the note is renamed.
+        addresses = [p for p in note.meta.get("source_paths", []) if isinstance(p, str)] \
+            if isinstance(note.meta.get("source_paths"), list) else []
+        if path not in addresses:
+            addresses.append(path)
+        note.meta["source_paths"] = addresses[-10:]
         note.stamp(NoteType.CONVERSATION, origin=session_id)
 
     _write_retrying(vault, path, edit)
+    _remember_path(session_id, path)
     try:
         await get_index().sync()
     except Exception:
@@ -343,14 +434,28 @@ async def forget_conversation(session_id: str) -> int:
     conversation = find_conversation_note(vault, session_id)
     if conversation is None:
         return 0
-    marker = f"[[{conversation.path.removesuffix('.md')}|"
+    # The addresses lines learnt from this chat may point to: where the note
+    # is now, and where it was when they were written.
+    addresses = {conversation.path.removesuffix(".md")}
+    if isinstance(conversation.meta.get("source_paths"), list):
+        addresses |= {str(p).removesuffix(".md") for p in conversation.meta["source_paths"]}
+
+    def learnt_here(line: str) -> bool:
+        """Whether NOVA wrote ``line`` from this chat: it ends in its source link.
+
+        A line of the user's own that merely mentions or links the chat is
+        not one of them and is left alone.
+        """
+        match = _SOURCE_SUFFIX.search(line)
+        return bool(match) and match.group(1).strip() in addresses
+
     touched = 0
     for note in list(vault.notes()):
-        if note.path == conversation.path or marker not in note.body:
+        if note.path == conversation.path or not any(learnt_here(l) for l in note.body.splitlines()):
             continue
 
         def edit(n: Note) -> None:
-            n.body = "\n".join(l for l in n.body.splitlines() if marker not in l) + "\n"
+            n.body = "\n".join(l for l in n.body.splitlines() if not learnt_here(l)) + "\n"
 
         _write_retrying(vault, note.path, edit)
         touched += 1
@@ -361,6 +466,7 @@ async def forget_conversation(session_id: str) -> int:
         ]:
             vault.delete(note.path)
     vault.delete(conversation.path)
+    _remember_path(session_id, None)
     try:
         await get_index().sync()
     except Exception:

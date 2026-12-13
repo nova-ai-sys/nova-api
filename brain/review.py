@@ -176,7 +176,7 @@ def _statements(note: Note) -> list[str]:
     bullets = [b for b in bullets if len(b) > 12 and not b.startswith("[[")]
     if bullets:
         return bullets[-_MAX_STATEMENTS:]
-    paragraphs = [l for l in lines if len(l) > 20 and not l.startswith("#")]
+    paragraphs = [l for l in lines if len(l) > 20 and not l.startswith(("#", "- ", "* ", "[["))]
     return paragraphs[:_MAX_STATEMENTS]
 
 
@@ -235,10 +235,11 @@ async def check_note(path: str, llm: Any = None) -> int:
             continue
         for item in found:
             try:
-                hit = hits[int(item.get("passage")) - 1]
-            except (TypeError, ValueError, IndexError):
+                number = int(item.get("passage"))
+                hit = hits[number - 1]
+            except (TypeError, ValueError, IndexError, OverflowError):
                 continue
-            if int(item.get("passage")) < 1:
+            if number < 1:
                 continue
             summary = scrub(" ".join(str(item.get("summary") or "").split())) or (
                 "These two notes disagree."
@@ -312,13 +313,15 @@ async def resolve(review_id: str, comment: str) -> dict[str, Any] | None:
     review = await get_review(review_id)
     if review is None:
         return None
-    comment = scrub(comment.strip())
+    if review["status"] != "open":
+        return review  # already settled: answering twice changes nothing
+    # The user's own words, kept as written.
+    comment = comment.strip()
     vault = get_vault()
     path = f"reviews/{datetime.now(timezone.utc):%Y-%m-%d}-{slugify(review['summary'])[:50]}-{review_id[:8]}.md"
-    settles = [
-        f"- [[{s['path'].removesuffix('.md')}|{s['title']}]]: {s['excerpt']}"
-        for s in review["sources"]
-    ]
+    # Links only. Quoting what the notes said would put the rejected claim
+    # in a note that recall presents as "the user's ruling".
+    settles = [f"- [[{s['path'].removesuffix('.md')}|{s['title']}]]" for s in review["sources"]]
     note = Note(
         path=path,
         body="\n".join(
@@ -327,7 +330,7 @@ async def resolve(review_id: str, comment: str) -> dict[str, Any] | None:
         ) + "\n",
         meta={"title": review["summary"], "overrides": [s["path"] for s in review["sources"]]},
     ).stamp(NoteType.RESOLUTION, origin=f"review:{review_id}")
-    vault.write(note)
+    vault.write(note, force=True)
     try:
         await get_index().sync()
     except Exception:

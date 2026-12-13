@@ -16,8 +16,10 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+import aiosqlite
+
 from brain.note import Note, NoteType
-from brain.paths import resolve_in_brain
+from brain.paths import brain_root, resolve_in_brain
 from brain.service import get_vault
 from brain.vault import NoteNotFound
 from memory.database import get_db as _connect, get_db_path
@@ -130,10 +132,18 @@ async def create_project(name: str, color: str | None = None) -> Project:
             color=color,
             created_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         )
-        await db.execute(
-            "INSERT INTO projects (id, name, slug, color, created_at) VALUES (?, ?, ?, ?, ?)",
-            (project.id, project.name, project.slug, project.color, project.created_at),
-        )
+        try:
+            await db.execute(
+                "INSERT INTO projects (id, name, slug, color, created_at) VALUES (?, ?, ?, ?, ?)",
+                (project.id, project.name, project.slug, project.color, project.created_at),
+            )
+        except aiosqlite.IntegrityError:
+            # Two requests chose the same slug at the same moment.
+            project.slug = slug = f"{slug}-{project.id[:6]}"
+            await db.execute(
+                "INSERT INTO projects (id, name, slug, color, created_at) VALUES (?, ?, ?, ?, ?)",
+                (project.id, project.name, project.slug, project.color, project.created_at),
+            )
         await db.commit()
     finally:
         await db.close()
@@ -176,7 +186,13 @@ async def delete_project(project_id: str, forget: bool = False) -> None:
     finally:
         await db.close()
     if forget:
-        shutil.rmtree(resolve_in_brain(f"projects/{project.slug}"), ignore_errors=True)
+        # The folder itself, by its own name. If it is a link to somewhere
+        # else, only the link goes: what it points to is not this project's.
+        folder = brain_root() / "projects" / project.slug
+        if folder.is_symlink():
+            folder.unlink(missing_ok=True)
+        elif folder.is_dir():
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 # ── Instructions (kept in the brain, so they can be edited anywhere) ──
@@ -200,9 +216,6 @@ def set_instructions(project: Project, text: str) -> None:
         note = vault.read(path)
     except NoteNotFound:
         note = Note(path=path, meta={"title": project.name})
-    from brain.scrub import scrub
-
-    text = scrub(text)
     note.body = f"# {project.name}\n\n{text.strip()}\n" if text.strip() else f"# {project.name}\n"
     vault.write(note.stamp(NoteType.PROJECT))
 
