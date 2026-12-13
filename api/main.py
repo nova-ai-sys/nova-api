@@ -174,6 +174,10 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     application.add_middleware(CorrelationIdMiddleware)
+    # Added last, so it runs first: nothing else sees a refused request.
+    from api.origin_guard import OriginGuardMiddleware
+
+    application.add_middleware(OriginGuardMiddleware)
 
     # ── Routes ────────────────────────────────────────────────────
     application.include_router(router)
