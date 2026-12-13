@@ -200,6 +200,9 @@ def set_instructions(project: Project, text: str) -> None:
         note = vault.read(path)
     except NoteNotFound:
         note = Note(path=path, meta={"title": project.name})
+    from brain.scrub import scrub
+
+    text = scrub(text)
     note.body = f"# {project.name}\n\n{text.strip()}\n" if text.strip() else f"# {project.name}\n"
     vault.write(note.stamp(NoteType.PROJECT))
 

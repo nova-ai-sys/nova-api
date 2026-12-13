@@ -189,3 +189,21 @@ async def test_recall_uses_the_project_of_the_current_chat(vault, index):
         assert "ninth of May" in await recall.recall_block("when is the launch date?")
     finally:
         service.current_project.reset(token)
+
+
+def test_the_always_on_block_stays_within_its_budget_inside_a_project(vault, monkeypatch):
+    from brain import recall
+    from brain.projects import Project, set_instructions
+    from tools.token_counter import count_tokens_for_message
+
+    monkeypatch.setattr(recall, "ALWAYS_ON_BUDGET", 300)
+    long = " ".join(f"word{i}" for i in range(2000))
+    for path in ("instructions.md", "profile.md"):
+        note = vault.read(path)
+        note.body = f"# T\n\n{long}\n"
+        vault.write(note, force=True)
+    project = Project(id="p1", name="P", slug="p", color="green", created_at="")
+    set_instructions(project, "Be brief.")
+    block = recall.always_on_block("p")
+    assert "Be brief." in block
+    assert count_tokens_for_message(block) <= 300

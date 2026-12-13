@@ -403,3 +403,15 @@ async def test_old_memory_is_moved_into_the_brain_once(vault, tmp_path, monkeypa
     tables = {r[0] for r in sqlite3.connect(get_db_path()).execute("SELECT name FROM sqlite_master")}
     assert not tables & {"facts", "episodes", "documents"}
     assert await migrate.run() == {}
+
+
+async def test_a_secret_inside_a_document_or_project_instructions_is_not_stored(vault):
+    from brain.scrub import REDACTED
+
+    project = await projects.create_project("Keys")
+    secret = "ghp_" + "a1B2c3D4e5" * 4
+    doc = await documents.add_document(project, "deploy.txt", f"Token: {secret}\nRun at noon.".encode())
+    body = vault.read(doc["note_path"]).body
+    assert secret not in body and REDACTED in body and "Run at noon." in body
+    projects.set_instructions(project, f"Use {secret} when asked.")
+    assert secret not in projects.get_instructions(project.slug)

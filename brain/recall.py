@@ -75,8 +75,7 @@ def always_on_block(project: str | None = None) -> str:
     if project is None:
         project = current_project.get()
     vault = get_vault()
-    parts: list[str] = []
-    half = ALWAYS_ON_BUDGET // 2
+    found: list[tuple[str, str]] = []
     for path, heading in (
         (INSTRUCTIONS, "The user's instructions for how you should behave. Follow them:"),
         (PROFILE, "What you know about the user. Use it to personalise your answers:"),
@@ -86,16 +85,27 @@ def always_on_block(project: str | None = None) -> str:
         except NoteNotFound:
             continue
         if text:
-            parts.append(f"{heading}\n{_clip(text, half)}")
+            found.append((heading, text))
     if project:
         from brain.projects import get_instructions
 
         text = get_instructions(project)
         if text:
-            parts.append(
-                "This chat belongs to a project. The user's instructions for it:\n"
-                + _clip(text, half)
+            found.append(
+                ("This chat belongs to a project. The user's instructions for it:", text)
             )
+    # The budget is for the block as a whole: each part gets an equal share,
+    # and what a short part leaves unused goes to the longer ones.
+    parts: list[str] = []
+    # Headings, delimiters and the cut marker count towards it too.
+    left = ALWAYS_ON_BUDGET - 24 - sum(count_tokens_for_message(h) + 6 for h, _ in found)
+    by_length = sorted(found, key=lambda item: count_tokens_for_message(item[1]))
+    clipped: dict[str, str] = {}
+    for position, (heading, text) in enumerate(by_length):
+        share = left // (len(by_length) - position)
+        clipped[heading] = _clip(text, share)
+        left -= min(share, count_tokens_for_message(clipped[heading]))
+    parts = [f"{heading}\n{clipped[heading]}" for heading, _ in found]
     if not parts:
         return ""
     return "\n\n--- ABOUT THE USER ---\n" + "\n\n".join(parts) + "\n--- END ABOUT THE USER ---\n"

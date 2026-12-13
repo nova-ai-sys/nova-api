@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 import structlog
 
+from brain.scrub import scrub
 from brain.note import Note, NoteType
 from brain.projects import Project, slugify
 from brain.service import get_index, get_vault
@@ -261,7 +262,7 @@ async def add_document(
     if source_id:
         meta["source_id"] = source_id
     note = vault.write(
-        Note(path=path, body=f"# {name}\n\n{text}\n", meta=meta).stamp(NoteType.DOCUMENT, origin=kind)
+        Note(path=path, body=f"# {name}\n\n{scrub(text)}\n", meta=meta).stamp(NoteType.DOCUMENT, origin=kind)
     )
     try:
         await get_index().sync()
