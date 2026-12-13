@@ -24,43 +24,121 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 # ── Ollama model catalogue (tier → list of known model names) ────────
+#
+# Names and download sizes were checked against the Ollama registry in
+# December 2026. Order within a tier is by size.
 
 OLLAMA_MODEL_TIERS: dict[str, list[str]] = {
     "basic": [
         "gemma3:1b",
+        "deepseek-r1:1.5b",
         "llama3.2:1b",
         "qwen3:1.7b",
-        "phi4-mini",
-        "deepseek-r1:1.5b",
         "smollm2:1.7b",
+        "llama3.2:3b",
+        "phi4-mini",
+        "qwen3:4b",
     ],
     "intermediate": [
         "gemma3:4b",
-        "llama3.2:3b",
-        "llama3.1:8b",
-        "qwen3:8b",
         "mistral",
-        "phi4",
+        "llama3.1:8b",
         "deepseek-r1:8b",
+        "qwen3:8b",
+        "gemma4",
+        "gemma4:12b",
+        "gemma3:12b",
+        "phi4",
+        "qwen3:14b",
     ],
     "advanced": [
-        "gemma4:27b",
-        "llama3.3:70b",
-        "qwen3:32b",
-        "deepseek-r1:32b",
+        "gpt-oss:20b",
+        "mistral-small3.2:24b",
+        "gemma3:27b",
+        "qwen3.8:27b",
+        "qwen3:30b",
         "command-r:35b",
+        "deepseek-r1:32b",
+        "qwen3:32b",
+        "llama3.3:70b",
+        "gpt-oss:120b",
     ],
 }
 
-# Approximate download sizes in GB for catalogue models (shown before pulling).
+# Download sizes in GB for catalogue models (shown before pulling).
 OLLAMA_MODEL_SIZES_GB: dict[str, float] = {
-    "gemma3:1b": 0.8, "llama3.2:1b": 1.3, "qwen3:1.7b": 1.4, "phi4-mini": 2.5,
-    "deepseek-r1:1.5b": 1.1, "smollm2:1.7b": 1.8,
-    "gemma3:4b": 3.3, "llama3.2:3b": 2.0, "llama3.1:8b": 4.9, "qwen3:8b": 5.2,
-    "mistral": 4.1, "phi4": 9.1, "deepseek-r1:8b": 4.9,
-    "gemma4:27b": 17.0, "llama3.3:70b": 43.0, "qwen3:32b": 20.0,
-    "deepseek-r1:32b": 20.0, "command-r:35b": 20.0,
+    "gemma3:1b": 0.8, "deepseek-r1:1.5b": 1.1, "llama3.2:1b": 1.3, "qwen3:1.7b": 1.4,
+    "smollm2:1.7b": 1.8, "llama3.2:3b": 2.0, "phi4-mini": 2.5, "qwen3:4b": 2.5,
+    "gemma3:4b": 3.4, "mistral": 4.4, "llama3.1:8b": 4.9, "deepseek-r1:8b": 5.2,
+    "qwen3:8b": 5.2, "gemma4": 6.6, "gemma4:12b": 8.0, "gemma3:12b": 8.2,
+    "phi4": 9.1, "qwen3:14b": 9.3,
+    "gpt-oss:20b": 13.8, "mistral-small3.2:24b": 15.2, "gemma3:27b": 17.4,
+    "qwen3.8:27b": 17.7, "qwen3:30b": 18.6, "command-r:35b": 18.7,
+    "deepseek-r1:32b": 19.9, "qwen3:32b": 20.2, "llama3.3:70b": 42.5,
+    "gpt-oss:120b": 65.4,
 }
+
+# ── Choosing a model for this machine ────────────────────────────────
+#
+# NOVA needs native tool calling (about forty tool schemas) and a 16k context.
+# The qwen3 family does both reliably at every size, so the default is the
+# largest qwen3 that fits: gemma models tend to invent tool names. A model
+# "fits" when its weights plus the context cache and the embeddings model
+# leave the system room to breathe -- on Apple Silicon and on a GPU alike,
+# a model that spills out of fast memory answers several times slower.
+#
+# Measured on a 24 GB Apple M6 with the agent evals (December 2026):
+# qwen3:14b passes 11/15 at a 7 s median without reasoning and 14/15 at 48 s
+# with it. Nothing larger has been measured here yet.
+
+#: Share of total memory the GPU can use for a model: about two thirds on
+#: Apple Silicon, and a fair proxy for a discrete card of similar size.
+_USABLE_MEMORY_SHARE = 0.67
+#: Memory beyond the weights for a 16k context cache; small models need less.
+_CONTEXT_OVERHEAD_GB = 2.0
+
+#: Preferred default per memory size, largest first: (minimum GB, model).
+_DEFAULT_BY_MEMORY: list[tuple[float, str]] = [
+    (48.0, "qwen3:30b"),
+    (22.0, "qwen3:14b"),
+    (14.0, "qwen3:8b"),
+    (7.0, "qwen3:4b"),
+    (0.0, "qwen3:1.7b"),
+]
+
+
+def total_memory_gb() -> float | None:
+    """Memory of this machine in GB, or ``None`` if it cannot be read."""
+    try:
+        import psutil
+
+        return psutil.virtual_memory().total / 1024**3
+    except Exception:
+        return None
+
+
+def model_fits(name: str, memory_gb: float | None = None) -> bool | None:
+    """Whether ``name`` runs comfortably here; ``None`` if that is unknown."""
+    size = OLLAMA_MODEL_SIZES_GB.get(name)
+    memory = total_memory_gb() if memory_gb is None else memory_gb
+    if size is None or memory is None:
+        return None
+    overhead = min(_CONTEXT_OVERHEAD_GB, size * 0.5)
+    return size + overhead <= memory * _USABLE_MEMORY_SHARE
+
+
+def recommended_model(memory_gb: float | None = None) -> str:
+    """The model NOVA suggests for a machine with ``memory_gb`` of memory."""
+    memory = total_memory_gb() if memory_gb is None else memory_gb
+    if memory is None:
+        return "qwen3:8b"
+    # A machine reports slightly less than its nominal size (24 GB shows as
+    # 23.x on some), hence the thresholds sit a little under the round number.
+    for minimum, name in _DEFAULT_BY_MEMORY:
+        if memory >= minimum:
+            return name
+    return _DEFAULT_BY_MEMORY[-1][1]
+
 
 # Flat reverse lookup: model_name → tier
 _MODEL_TO_TIER: dict[str, str] = {
@@ -77,7 +155,9 @@ _SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "settings.jso
 
 PROVIDER: str = os.getenv("NOVA_PROVIDER", "ollama").lower()
 OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-MODEL_NAME: str = os.getenv("NOVA_MODEL_NAME", "gemma3:4b")
+# Unset, the model is chosen for this machine's memory; Settings or
+# ``NOVA_MODEL_NAME`` override it.
+MODEL_NAME: str = os.getenv("NOVA_MODEL_NAME", "").strip() or recommended_model()
 TEMPERATURE: float = float(os.getenv("NOVA_TEMPERATURE", "0.7"))
 KEEP_ALIVE: int = int(os.getenv("NOVA_KEEP_ALIVE", "-1"))
 # Ollama defaults to a very small context window (2048 tokens on most models),

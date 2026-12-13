@@ -124,7 +124,12 @@ def _sse(obj: dict[str, Any]) -> str:
 
 async def build_catalog() -> list[dict[str, Any]]:
     """Return the known-model catalogue, flagging which are already downloaded."""
+    from agent.llm import model_fits, recommended_model
+
     downloaded = {m["name"] for m in await list_ollama_models()}
+    # Ollama lists an untagged pull as "name:latest".
+    downloaded |= {name.removesuffix(":latest") for name in downloaded}
+    recommended = recommended_model()
     catalog: list[dict[str, Any]] = []
     for tier, names in OLLAMA_MODEL_TIERS.items():
         for name in names:
@@ -134,6 +139,10 @@ async def build_catalog() -> list[dict[str, Any]]:
                 "provider": "Ollama (local)",
                 "size_gb": OLLAMA_MODEL_SIZES_GB.get(name, 0.0),
                 "downloaded": name in downloaded,
+                # Whether it runs comfortably on this machine (None: unknown),
+                # and whether it is the one NOVA suggests for it.
+                "fits": model_fits(name),
+                "recommended": name == recommended,
             })
     return catalog
 
