@@ -278,11 +278,25 @@ def _derive_session_title(messages: list[dict]) -> str:
     """Derive a display title from the first user message of a session."""
     for m in messages:
         if m.get("type") == "human":
-            content = _content_to_text(m.get("content")).strip().replace("\n", " ")
+            content = _own_words(_content_to_text(m.get("content"))).strip().replace("\n", " ")
             if not content:
                 continue
             return content[:50] + "…" if len(content) > 50 else content
     return "New chat"
+
+
+def _own_words(message: str) -> str:
+    """What the user typed, without the text of the files attached to it.
+
+    A message with nothing typed is named after its files.
+    """
+    from brain.tools import attachments
+
+    files = attachments(message)
+    if not files:
+        return message
+    _, mark, typed = message.rpartition("\n\n[Message]\n")
+    return typed if mark and typed.strip() else ", ".join(files)
 
 
 def _list_sessions_from_disk() -> list[dict]:
@@ -964,7 +978,8 @@ async def generate_title(request: TitleRequest) -> TitleResponse:
     from agent.llm import get_llm
 
     model = get_llm()
-    fallback = request.message[:50] + ("…" if len(request.message) > 50 else "")
+    message = _own_words(request.message).strip() or request.message
+    fallback = message[:50] + ("…" if len(message) > 50 else "")
 
     if not model:
         return TitleResponse(title=fallback)
@@ -974,7 +989,7 @@ async def generate_title(request: TitleRequest) -> TitleResponse:
             HumanMessage(
                 content=(
                     "Generate a very short title (max 6 words) for a chat that "
-                    f'starts with: "{request.message[:300]}". '
+                    f'starts with: "{message[:300]}". '
                     "Reply with ONLY the title, no quotes, no punctuation at the end."
                 )
             )
