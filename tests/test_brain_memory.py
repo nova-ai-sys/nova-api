@@ -263,6 +263,16 @@ async def test_projects_get_their_own_area_and_unique_folders(vault):
     assert "Cite every source." not in recall.always_on_block()
 
 
+async def test_renaming_a_project_renames_its_note_and_keeps_its_instructions(vault):
+    project = await projects.create_project("Tesis")
+    projects.set_instructions(project, "Cite every source.")
+    await projects.update_project(project.id, name="Doctorado")
+    note = vault.read("projects/tesis/project.md")
+    assert note.meta["title"] == "Doctorado"
+    assert note.body.startswith("# Doctorado")
+    assert projects.get_instructions("tesis") == "Cite every source."
+
+
 async def test_a_chat_belongs_to_at_most_one_project(vault):
     a = await projects.create_project("A")
     b = await projects.create_project("B")

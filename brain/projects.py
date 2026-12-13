@@ -159,6 +159,7 @@ async def update_project(
     project_id: str, name: str | None = None, color: str | None = None
 ) -> Project:
     project = await get_project(project_id)
+    renamed = name is not None and bool(name.strip()) and name.strip() != project.name
     if name is not None and name.strip():
         project.name = name.strip()
     if color is not None:
@@ -172,6 +173,9 @@ async def update_project(
         await db.commit()
     finally:
         await db.close()
+    if renamed:
+        # The project's note carries its name: the brain would keep the old one.
+        set_instructions(project, get_instructions(project.slug))
     return project
 
 
@@ -216,6 +220,7 @@ def set_instructions(project: Project, text: str) -> None:
         note = vault.read(path)
     except NoteNotFound:
         note = Note(path=path, meta={"title": project.name})
+    note.meta["title"] = project.name
     note.body = f"# {project.name}\n\n{text.strip()}\n" if text.strip() else f"# {project.name}\n"
     vault.write(note.stamp(NoteType.PROJECT))
 
