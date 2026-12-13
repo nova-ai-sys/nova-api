@@ -31,6 +31,9 @@ dependencies = [
     # Memory & scheduling
     "aiosqlite>=0.20.0",
     "apscheduler>=3.10,<4",
+    # Brain (Markdown vault): front matter and external edits
+    "pyyaml>=6.0",
+    "watchfiles>=1.0",
     # Observability
     "structlog>=24.1.0",
     # Host resource metrics (CPU / RAM / GPU panel)
@@ -42,7 +45,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["agent", "tools", "nova_mcp", "nova_a2a", "memory", "api", "connections", "scheduler", "sandbox"]
+packages = ["agent", "tools", "nova_mcp", "nova_a2a", "memory", "api", "connections", "scheduler", "sandbox", "brain"]
 
 [dependency-groups]
 dev = [

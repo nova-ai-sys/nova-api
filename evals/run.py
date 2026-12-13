@@ -38,6 +38,7 @@ def _isolate(tmp: Path) -> None:
         CONNECTIONS_DB_PATH=str(tmp / "connections.db"),
         ACTIONS_PATH=str(tmp / "actions.json"),
         NOVA_WORKSPACE_DIR=str(tmp / "workspace"),
+        NOVA_SYS_DIR=str(tmp / "nova-sys"),
         # The sandbox container is optional here; run code on this machine.
         CODE_EXEC_MODE=os.getenv("EVAL_CODE_EXEC_MODE", "subprocess"),
     )

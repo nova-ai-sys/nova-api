@@ -31,3 +31,5 @@ def isolate_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("ACTIONS_PATH", str(tmp_path / "pending_actions.json"))
     # File tools read only from the workspace; never the developer's ~/NOVA.
     monkeypatch.setenv("NOVA_WORKSPACE_DIR", str(tmp_path / "workspace"))
+    # The brain is the user's memory; never the real nova-sys folder.
+    monkeypatch.setenv("NOVA_SYS_DIR", str(tmp_path / "nova-sys"))
