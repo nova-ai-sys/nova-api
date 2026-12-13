@@ -16,6 +16,7 @@ from typing import Optional
 
 import structlog
 
+from agent.messages import content_to_text
 from memory.database import get_db
 from memory.episodic import EpisodicMemoryStore
 from memory.models import MemoryFact
@@ -102,7 +103,7 @@ class ConversationMemoryManager:
 
         try:
             response = await llm.ainvoke([HumanMessage(content=prompt)])
-            content = response.content.strip()
+            content = content_to_text(response.content).strip()
 
             # Strip markdown fences if present
             if content.startswith("```"):
@@ -147,7 +148,7 @@ class ConversationMemoryManager:
 
         try:
             response = await llm.ainvoke([HumanMessage(content=prompt)])
-            content = response.content.strip()
+            content = content_to_text(response.content).strip()
 
             if content.startswith("```"):
                 content = content.split("\n", 1)[-1]

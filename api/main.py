@@ -8,6 +8,7 @@ Run with::
 from __future__ import annotations
 
 import os
+from importlib.metadata import PackageNotFoundError, version
 from contextlib import asynccontextmanager
 
 import structlog
@@ -21,9 +22,16 @@ from api.routes import router
 from api.routes_a2a import a2a_router as a2a_rpc_router
 from api.routes_a2a import router as a2a_router
 from api.routes_a2a import well_known_router as a2a_well_known_router
+from api.routes_actions import router as actions_router
 from api.routes_connections import router as connections_router
 
 load_dotenv()
+
+try:
+    # One source of truth: pyproject.toml, which release-please bumps.
+    __version__ = version("nova-api")
+except PackageNotFoundError:  # running from a checkout that was never installed
+    __version__ = "0.0.0"
 
 # Configure structured logging before any log statements
 configure_logging()
@@ -85,7 +93,16 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("scheduler not started", error=str(exc))
 
-    logger.info("NOVA API started")
+    from tools.code_executor import get_mode
+    from tools.workspace import workspace_root
+
+    if get_mode() == "subprocess":
+        logger.warning(
+            "execute_python runs on this machine, not in the sandbox: it can "
+            "reach your files and the network. Set CODE_EXEC_MODE=sandbox "
+            "(the docker compose default) to isolate it."
+        )
+    logger.info("NOVA API started", workspace=str(workspace_root()), code_exec=get_mode())
     yield
 
     # ── Shutdown scheduler ────────────────────────────────────────
@@ -99,21 +116,43 @@ async def lifespan(app: FastAPI):
     logger.info("NOVA API shutting down")
 
 
+_CORS_ORIGIN_REGEX = (
+    r"^https?://("
+    r"localhost|127\.0\.0\.1|\[::1\]"
+    r"|10(\.\d{1,3}){3}"
+    r"|192\.168(\.\d{1,3}){2}"
+    r"|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2}"
+    r"|[a-z0-9-]+\.local"
+    r")(:\d+)?$"
+)
+
+
+def _extra_cors_origins() -> list[str]:
+    """Origins outside the home network, from ``NOVA_CORS_ORIGINS`` (comma separated)."""
+    raw = os.getenv("NOVA_CORS_ORIGINS", "")
+    return [o.strip().rstrip("/") for o in raw.split(",") if o.strip() and o.strip() != "*"]
+
+
 def create_app() -> FastAPI:
     """Application factory for ``uvicorn api.main:create_app --factory``."""
 
     application = FastAPI(
         title="NOVA Agent API",
         description="REST API for the NOVA conversational AI agent",
-        version="0.3.0",
+        version=__version__,
         lifespan=lifespan,
     )
 
     # ── Middleware (order matters: outermost first) ────────────────
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://localhost:3000", "*"],
-        allow_credentials=True,
+        # The UI reaches the API through the Vite proxy (same origin), so CORS
+        # only matters for direct calls. Allow this machine and the home
+        # network -- a phone on the same Wi-Fi -- and nobody else: with "*",
+        # any website open in the browser could drive the agent's tools.
+        allow_origin_regex=_CORS_ORIGIN_REGEX,
+        allow_origins=_extra_cors_origins(),
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -122,6 +161,7 @@ def create_app() -> FastAPI:
     # ── Routes ────────────────────────────────────────────────────
     application.include_router(router)
     application.include_router(connections_router)
+    application.include_router(actions_router)
     application.include_router(a2a_router)
     # No prefix: RFC 8615 pins the Agent Card to /.well-known on the origin,
     # so this one cannot sit under /api/v1 and still be discoverable. The RPC
@@ -154,7 +194,10 @@ def create_app() -> FastAPI:
         # Ollama connectivity
         try:
             import httpx
-            ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+
+            from agent.llm import get_ollama_base_url
+
+            ollama_url = get_ollama_base_url()
             async with httpx.AsyncClient(timeout=3) as client:
                 resp = await client.get(f"{ollama_url}/api/tags")
                 subsystems["ollama"] = "connected" if resp.status_code == 200 else "error"
@@ -166,7 +209,7 @@ def create_app() -> FastAPI:
         return {
             "status": overall,
             "service": "nova-agent",
-            "version": "0.3.0",
+            "version": __version__,
             "subsystems": subsystems,
         }
 

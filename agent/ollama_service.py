@@ -20,9 +20,9 @@ from typing import Any, AsyncGenerator
 import httpx
 
 from agent.llm import (
-    OLLAMA_BASE_URL,
     OLLAMA_MODEL_SIZES_GB,
     OLLAMA_MODEL_TIERS,
+    get_ollama_base_url,
     list_ollama_models,
 )
 
@@ -38,11 +38,11 @@ async def ollama_status() -> dict[str, Any]:
     """Return real-time Ollama reachability."""
     try:
         async with httpx.AsyncClient() as client:
-            resp = await client.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=3)
+            resp = await client.get(f"{get_ollama_base_url()}/api/tags", timeout=3)
             resp.raise_for_status()
-        return {"running": True, "base_url": OLLAMA_BASE_URL}
+        return {"running": True, "base_url": get_ollama_base_url()}
     except Exception:
-        return {"running": False, "base_url": OLLAMA_BASE_URL}
+        return {"running": False, "base_url": get_ollama_base_url()}
 
 
 async def start_ollama() -> dict[str, Any]:
@@ -86,9 +86,11 @@ async def stream_pull(model: str) -> AsyncGenerator[str, None]:
     """
     payload = {"name": model, "stream": True}
     try:
-        async with httpx.AsyncClient(timeout=None) as client:
+        # No read timeout (a multi-GB pull streams for a long time), but a
+        # connect timeout, so a wrong URL fails fast instead of hanging.
+        async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5)) as client:
             async with client.stream(
-                "POST", f"{OLLAMA_BASE_URL}/api/pull", json=payload
+                "POST", f"{get_ollama_base_url()}/api/pull", json=payload
             ) as resp:
                 if resp.status_code != 200:
                     body = (await resp.aread()).decode("utf-8", "replace")
