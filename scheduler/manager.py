@@ -40,6 +40,10 @@ from scheduler.store import SchedulerStore
 
 logger = structlog.stdlib.get_logger(__name__)
 
+#: How late a run may start and still count: a night's sleep, not a holiday.
+MISFIRE_GRACE_SECONDS = 12 * 60 * 60
+
+
 class SchedulerManager:
     """Manages APScheduler lifecycle and task execution."""
 
@@ -255,6 +259,10 @@ class SchedulerManager:
             args=[task.id, task.prompt],
             replace_existing=True,
             name=task.name,
+            # A laptop sleeps: a run that came due while it was closed still
+            # happens when it wakes, once, however many were missed.
+            misfire_grace_time=MISFIRE_GRACE_SECONDS,
+            coalesce=True,
         )
 
     def describe_task(self, task: ScheduledTask, lang: str = "en") -> dict[str, Any]:

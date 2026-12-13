@@ -250,6 +250,8 @@ class OllamaCatalogModel(BaseModel):
     provider: str = "Ollama (local)"
     size_gb: float = 0.0
     downloaded: bool = False
+    fits: Optional[bool] = None
+    recommended: bool = False
 
 
 class OllamaCatalogResponse(BaseModel):
