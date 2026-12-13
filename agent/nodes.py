@@ -52,6 +52,12 @@ SYSTEM_PROMPT = (
     "- **list_directory / read_text_file / read_csv / read_excel**: Use to browse and "
     "read files in the user's NOVA workspace folder. Paths are relative to it; "
     "files elsewhere cannot be read, so ask the user to copy them there.\n"
+    "- **remember**: Save one short fact about the user in your memory when they ask you to "
+    "remember something or tell you something about themselves worth keeping.\n"
+    "- **save_file_to_memory**: Keep a file attached to the current message in your memory when "
+    "the user asks you to save or remember it.\n"
+    "- NEVER say you have saved, stored or remembered something unless one of those two tools "
+    "returned SAVED in this turn. If you did not call them, say so.\n"
     "- **rag_search**: Search your memory: the user's notes, earlier conversations and project documents. Use when "
     "the user asks about their documents, notes or something from an earlier chat.\n"
     "- **web_search**: Search the web for current, real-time information. Use when the "
@@ -164,7 +170,9 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
     from agent import chat_tools
 
     if not chat_tools.in_chat():
-        tools = [t for t in tools if t.name not in chat_tools.CHAT_ONLY]
+        from brain.tools import CHAT_ONLY as memory_only
+
+        tools = [t for t in tools if t.name not in chat_tools.CHAT_ONLY | memory_only]
     llm_with_tools = llm.bind_tools(tools) if tools else llm
 
     # Build messages: system prompt + memory context + conversation history

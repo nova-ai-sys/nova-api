@@ -33,7 +33,9 @@ from brain.vault import PROFILE, NoteConflict, NoteNotFound, Vault
 
 logger = structlog.stdlib.get_logger(__name__)
 
-MIN_MESSAGES = 4
+#: One exchange is enough: "here is my profile" and its answer is a whole
+#: conversation, and waiting for a second one lost it.
+MIN_MESSAGES = 2
 #: Seconds of silence before a conversation is written up. One write per
 #: pause instead of one per message.
 WRITE_DELAY = float(os.getenv("NOVA_BRAIN_WRITE_DELAY", "45"))

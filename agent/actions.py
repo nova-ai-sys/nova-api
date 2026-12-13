@@ -48,6 +48,12 @@ current_origin: contextvars.ContextVar[str] = contextvars.ContextVar(
     "nova_current_origin", default="chat"
 )
 
+#: What the user wrote in the turn under way, attachments included, for the
+#: tools that act on it (saving an attached file to memory).
+current_message: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "nova_current_message", default=""
+)
+
 _PENDING_REPLY = (
     "ACTION_PENDING_CONFIRMATION: nothing has been done yet. The user now sees "
     "a card with exactly these details and a Confirm button. Tell them, in "

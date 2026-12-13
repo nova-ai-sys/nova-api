@@ -477,6 +477,7 @@ async def chat(request: ChatRequest) -> ChatResponse:
     """Send a message to the NOVA agent and get a response."""
     actions.current_session.set(request.session_id)
     actions.current_origin.set("chat")
+    actions.current_message.set(request.message)
     await _enter_project(request.session_id, request.project_id)
     try:
         session = _get_session(request.session_id)
@@ -724,6 +725,8 @@ async def _run_langgraph_task(
     # is what any service tool called during the turn records against.
     actions.current_session.set(session_id)
     actions.current_origin.set("chat")
+    last = (input_state.get("messages") or [None])[-1]
+    actions.current_message.set(content_to_text(last.content) if isinstance(last, HumanMessage) else "")
     tools_used: list[dict] = []
     final_state: Dict[str, Any] | None = None
     cancelled = False

@@ -122,7 +122,7 @@ async def test_lines_the_user_wrote_are_never_touched(vault):
 
 async def test_short_chats_and_unreadable_answers_write_nothing(vault):
     before = set(vault.paths())
-    assert await writer.remember_conversation("s1", CHAT[:2], llm=FakeLLM(WRITE_UP)) is None
+    assert await writer.remember_conversation("s1", CHAT[:1], llm=FakeLLM(WRITE_UP)) is None
     assert await writer.remember_conversation("s1", CHAT, llm=FakeLLM("sorry, I cannot")) is None
     assert set(vault.paths()) == before
 
@@ -451,3 +451,8 @@ async def test_scrubbing_is_precise():
     ):
         assert secret not in scrub(text), text
 
+
+
+async def test_one_exchange_is_enough_to_be_written_up(vault):
+    note = await writer.remember_conversation("s-short", CHAT[:2], llm=FakeLLM(WRITE_UP))
+    assert note is not None and note.path.startswith("conversations/")

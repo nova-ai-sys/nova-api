@@ -115,8 +115,9 @@ def get_tools() -> List[BaseTool]:
     # node can run them; ``agent_node`` leaves them out of turns nobody is
     # watching (see agent.chat_tools).
     from agent.chat_tools import TOOLS as chat_tools
+    from brain.tools import TOOLS as memory_tools
 
-    return local + chat_tools + _service_tools + _mcp_tools
+    return local + chat_tools + memory_tools + _service_tools + _mcp_tools
 
 
 # ── Graph construction ───────────────────────────────────────────────
