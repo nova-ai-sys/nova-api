@@ -86,8 +86,6 @@ async def test_one_off_is_returned_with_its_offset_and_described_locally(model):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text, lang, fragment", [
-    ("every Friday at 9", None, "not what to do"),
-    ("cada viernes a las 9", None, "no qué hay que hacer"),
     ("today at 9 remind me to call Ana", None, "already passed"),
     ("hoy recuérdame llamar a Ana", None, "¿A qué hora de hoy?"),
     ("today remind me to call Ana", "es", "¿A qué hora de hoy?"),

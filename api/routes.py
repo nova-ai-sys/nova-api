@@ -12,7 +12,7 @@ from typing import Any, Dict
 import httpx
 import structlog
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
@@ -1184,7 +1184,7 @@ async def list_schedule_templates(lang: str = Query(default="en")) -> ScheduleTe
 
 
 @router.post("/scheduler/parse", response_model=ScheduleParseResponse)
-async def parse_schedule_text(body: ScheduleParseRequest) -> ScheduleParseResponse:
+async def parse_schedule_text(body: ScheduleParseRequest) -> Any:
     """Read a name, a prompt and a schedule out of a sentence.
 
     Does not create the task: the UI shows the result and the user confirms.
@@ -1195,9 +1195,10 @@ async def parse_schedule_text(body: ScheduleParseRequest) -> ScheduleParseRespon
     try:
         return ScheduleParseResponse(**await interpret(body.text, body.timezone, body.lang))
     except InterpretError as exc:
-        raise HTTPException(status_code=422, detail=exc.message) from None
+        # ``code`` is stable, for the UI to react to; ``detail`` is for the user.
+        return JSONResponse(status_code=422, content={"detail": exc.message, "code": exc.code})
     except ScheduleError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
+        return JSONResponse(status_code=422, content={"detail": str(exc), "code": "bad_timezone"})
 
 
 @router.get("/scheduler/tasks", response_model=ScheduledTaskListResponse)
@@ -1285,6 +1286,20 @@ async def delete_scheduled_task(task_id: str) -> dict:
     if not deleted:
         raise HTTPException(status_code=404, detail="Scheduled task not found")
     return {"deleted": True, "task_id": task_id}
+
+
+@router.post("/scheduler/tasks/{task_id}/run", status_code=202)
+async def run_scheduled_task_now(task_id: str) -> dict:
+    """Run an automation now, whatever its schedule. Returns at once; the
+    result appears in the task's run history."""
+    from scheduler import get_scheduler
+
+    outcome = await get_scheduler().run_now(task_id)
+    if outcome == "missing":
+        raise HTTPException(status_code=404, detail="Scheduled task not found")
+    if outcome == "running":
+        raise HTTPException(status_code=409, detail="This automation is already running")
+    return {"started": True, "task_id": task_id}
 
 
 @router.get("/scheduler/tasks/{task_id}/logs", response_model=TaskExecutionListResponse)

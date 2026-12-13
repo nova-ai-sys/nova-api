@@ -450,15 +450,20 @@ async def test_parse_answers_422_with_a_helpful_message(client, monkeypatch):
     nothing = await client.post(f"{API}/parse", json={"text": "check the server", "timezone": "Europe/Madrid"})
     assert nothing.status_code == 422
     assert "every Friday at 9:00 check the invoices" in nothing.json()["detail"]
+    assert nothing.json()["code"] == "no_schedule"
 
     spanish = await client.post(f"{API}/parse", json={"text": "revisa el servidor", "lang": "es"})
     assert spanish.status_code == 422 and "No he entendido cuándo" in spanish.json()["detail"]
 
-    no_task = await client.post(f"{API}/parse", json={"text": "every Friday at 9"})
-    assert no_task.status_code == 422 and "not what to do" in no_task.json()["detail"]
+    # Only when: fine, the form asks what to do separately.
+    only_when = await client.post(f"{API}/parse", json={"text": "every Friday at 9"})
+    assert only_when.status_code == 200
+    assert only_when.json()["prompt"] == "" and only_when.json()["name"] == ""
+    assert only_when.json()["schedule"] == {"kind": "weekly", "time": "09:00", "days": [4]}
 
     bad_zone = await client.post(f"{API}/parse", json={"text": "every Friday at 9 call Ana", "timezone": "Nowhere"})
     assert bad_zone.status_code == 422 and "time zone" in bad_zone.json()["detail"]
+    assert bad_zone.json()["code"] == "bad_timezone"
 
     assert (await client.post(f"{API}/parse", json={"text": ""})).status_code == 422
     assert (await client.post(f"{API}/parse", json={"text": "x" * 1001})).status_code == 422
@@ -510,3 +515,33 @@ async def test_templates_are_listed_in_both_languages_and_are_creatable(client):
     for template in english:
         task = await create(client, name=template["name"], prompt=template["prompt"], schedule=template["schedule"])
         assert task["human"] == template["human"] and task["next_run"]
+
+
+@pytest.mark.asyncio
+async def test_run_now_starts_a_task_once_and_records_the_run(client, manager, monkeypatch):
+    import asyncio
+
+    from langchain_core.messages import AIMessage
+
+    import agent.graph
+
+    task = await create(client, schedule={"kind": "daily", "time": "08:00"})
+    gate = asyncio.Event()
+
+    async def answers(prompt):
+        await gate.wait()
+        return {"messages": [AIMessage(content="Done")], "total_tokens": 1}
+
+    monkeypatch.setattr(agent.graph, "run_agent_once", answers)
+    first = await client.post(f"{API}/tasks/{task['id']}/run")
+    assert first.status_code == 202 and first.json()["started"] is True
+    await asyncio.sleep(0)
+    assert (await client.post(f"{API}/tasks/{task['id']}/run")).status_code == 409
+    gate.set()
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if not manager._running_now:
+            break
+    (run,) = (await client.get(f"{API}/tasks/{task['id']}/logs")).json()["executions"]
+    assert run["succeeded"] is True
+    assert (await client.post(f"{API}/tasks/nope/run")).status_code == 404

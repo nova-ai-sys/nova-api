@@ -12,6 +12,7 @@ from those. Older tasks, and clients that still send them, carry raw APScheduler
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from datetime import datetime
@@ -50,6 +51,9 @@ class SchedulerManager:
     def __init__(self) -> None:
         self._store = SchedulerStore()
         self._scheduler: Optional[AsyncIOScheduler] = None
+        # Runs started by hand ("Run now"), so one task is not started twice.
+        self._running_now: set[str] = set()
+        self._manual_jobs: set[asyncio.Task] = set()
 
     @property
     def store(self) -> SchedulerStore:
@@ -299,6 +303,26 @@ class SchedulerManager:
             "next_run": upcoming.isoformat() if upcoming else None,
             "timezone": task.timezone,
         }
+
+    async def run_now(self, task_id: str) -> str:
+        """Start a task outside its schedule: "started", "running" or "missing"."""
+        task = await self._store.get_task(task_id)
+        if task is None:
+            return "missing"
+        if task_id in self._running_now:
+            return "running"
+        self._running_now.add(task_id)
+
+        async def run() -> None:
+            try:
+                await self._execute_task(task.id, task.prompt)
+            finally:
+                self._running_now.discard(task_id)
+
+        job = asyncio.get_running_loop().create_task(run())
+        self._manual_jobs.add(job)
+        job.add_done_callback(self._manual_jobs.discard)
+        return "started"
 
     async def _execute_task(self, task_id: str, prompt: str) -> None:
         """Execute a scheduled task by running the agent with the prompt."""

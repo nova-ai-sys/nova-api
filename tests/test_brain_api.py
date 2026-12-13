@@ -246,3 +246,8 @@ def test_the_old_memory_and_document_endpoints_are_gone(client):
 def test_deleting_a_chat_reports_what_was_forgotten(client):
     body = client.delete("/api/v1/chat/history/s1", params={"forget": "true"}).json()
     assert body["status"] == "cleared" and body["forgotten_notes"] == 0
+
+
+def test_scan_status_says_whether_a_check_is_running(client):
+    response = client.get("/api/v1/brain/reviews/scan")
+    assert response.status_code == 200 and response.json() == {"running": False}

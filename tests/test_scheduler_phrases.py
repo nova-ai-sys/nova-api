@@ -178,9 +178,6 @@ def test_sentences_the_rules_cannot_decide_are_left_to_the_caller(sentence):
 
 
 @pytest.mark.parametrize("sentence, code", [
-    ("every Friday at 9", "no_task"),
-    ("remind me every Friday", "no_task"),
-    ("cada lunes a las 9", "no_task"),
     ("today remind me to call Ana", "need_time"),
     ("hoy recuérdame llamar a Ana", "need_time"),
     ("today at 9 remind me to call Ana", "past"),
@@ -225,3 +222,10 @@ def test_tomorrow_across_the_spring_clock_change_keeps_the_wall_clock_time():
 def test_language_detection_without_schedule_words():
     assert detect_language("resume mi correo de la mañana") == "es"
     assert detect_language("summarise the email for my boss") == "en"
+
+
+@pytest.mark.parametrize("sentence", ["every Friday at 9", "remind me every Friday", "cada lunes a las 9"])
+def test_a_sentence_that_only_says_when_has_nothing_to_do(sentence):
+    parsed = parse_phrase(sentence, MADRID, NOW)
+    assert parsed is not None and parsed.prompt == "" and parsed.name == ""
+    assert parsed.schedule.kind == "weekly"

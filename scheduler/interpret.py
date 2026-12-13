@@ -216,11 +216,11 @@ async def interpret(
         if checked is None:
             raise InterpretError("no_schedule", detected)
         schedule, prompt = checked
-        if not prompt:
-            raise InterpretError("no_task", detected)
 
+    # A sentence that only says when ("every weekday at 9") comes back with an
+    # empty name and prompt: the form asks "What should NOVA do?" separately.
     return {
-        "name": make_name(prompt),
+        "name": make_name(prompt) if prompt else "",
         "prompt": prompt,
         "schedule": schedule.to_dict(),
         "human": describe(schedule, detected, tz),

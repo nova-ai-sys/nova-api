@@ -750,7 +750,14 @@ def parse_phrase(text: str, tz: ZoneInfo, now: Optional[datetime] = None) -> Opt
 
     prompt = clean_prompt(remaining)
     if not _strip_start(prompt, _REMINDER).strip(_EDGES):
-        raise PhraseError("no_task")  # "remind me every Friday" -- of what?
+        # "every Friday at 9" says when and not what. That is an answer to
+        # "When?" in the form, so it is returned with nothing to do.
+        return ParsedPhrase(
+            name="",
+            prompt="",
+            schedule=schedule,
+            lang=detect_language(text, facts.languages),
+        )
     return ParsedPhrase(
         name=make_name(prompt),
         prompt=prompt,

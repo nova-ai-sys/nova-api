@@ -292,6 +292,10 @@ async def scan(llm: Any = None) -> int:
         _scan_running = False
 
 
+def is_scanning() -> bool:
+    return _scan_running
+
+
 def start_scan() -> bool:
     if _scan_running:
         return False

@@ -269,6 +269,12 @@ async def reviews(status: Optional[str] = Query(None, pattern="^(open|resolved|d
     return {"reviews": await review.list_reviews(status), "open": await review.count_open()}
 
 
+@router.get("/reviews/scan")
+async def scan_status() -> dict[str, bool]:
+    """Whether a check of the whole brain is under way."""
+    return {"running": review.is_scanning()}
+
+
 @router.post("/reviews/scan")
 async def scan_reviews() -> dict[str, bool]:
     return {"started": review.start_scan()}
