@@ -4,6 +4,11 @@ Stores one row per (user, provider) in ``data/nova_connections.db`` with the
 access/refresh tokens encrypted at rest.  ``get_access_token`` is the entry
 point used by the provider MCP servers: it transparently refreshes an
 expired access token before returning it.
+
+Each row also records the ``client_id`` that issued its tokens.  NOVA can
+hold more than one client for a provider (its built-in public client and an
+application the user registered), and a refresh token only works with the
+client it was issued to.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ CREATE TABLE IF NOT EXISTS service_connections (
     refresh_token TEXT,               -- Fernet-encrypted
     expires_at    REAL,               -- epoch seconds, NULL = never expires
     scopes        TEXT,               -- space-delimited granted scopes
+    client_id     TEXT,               -- client that issued the tokens; NULL = pre-dates the column
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_id, provider)
@@ -55,6 +61,29 @@ CREATE TABLE IF NOT EXISTS provider_credentials (
     updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
+
+
+#: Columns added after the first release, as ``(table, column, definition)``.
+#: ``CREATE TABLE IF NOT EXISTS`` leaves an existing table untouched, so these
+#: are added one by one to databases created by an earlier version.
+_ADDED_COLUMNS = (("service_connections", "client_id", "TEXT"),)
+
+#: Database paths already brought up to date by this process.
+_migrated: set[str] = set()
+
+
+async def _ensure_columns(db: aiosqlite.Connection, db_path: str) -> None:
+    """Add any column an older database is missing (idempotent, cheap)."""
+    if db_path in _migrated:
+        return
+    for table, column, definition in _ADDED_COLUMNS:
+        async with db.execute(f"PRAGMA table_info({table})") as cursor:
+            existing = {row[1] for row in await cursor.fetchall()}
+        if existing and column not in existing:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            logger.info("connections database migrated", table=table, column=column)
+    await db.commit()
+    _migrated.add(db_path)
 
 
 def get_db_path() -> str:
@@ -74,6 +103,9 @@ class ServiceConnection:
     refresh_token: Optional[str] = None
     expires_at: Optional[float] = None
     scopes: Optional[str] = None
+    #: Client that issued the tokens.  ``None`` on connections stored before
+    #: this was recorded, which all came from user-supplied credentials.
+    client_id: Optional[str] = None
 
     @property
     def is_expired(self) -> bool:
@@ -92,6 +124,8 @@ async def init_connections_db() -> None:
         await db.execute("PRAGMA journal_mode=WAL;")
         await db.executescript(_SCHEMA_SQL)
         await db.commit()
+        _migrated.discard(db_path)
+        await _ensure_columns(db, db_path)
 
     logger.info("connections database initialized", path=db_path)
 
@@ -107,6 +141,8 @@ def _row_to_connection(row: aiosqlite.Row) -> ServiceConnection:
         refresh_token=decrypt(row["refresh_token"]) if row["refresh_token"] else None,
         expires_at=row["expires_at"],
         scopes=row["scopes"],
+        # Absent when a process reads a database the API has not migrated yet.
+        client_id=row["client_id"] if "client_id" in row.keys() else None,
     )
 
 
@@ -117,15 +153,25 @@ async def save_connection(conn: ServiceConnection) -> None:
     as Google omit it on subsequent consents.
     """
     existing = await get_connection(conn.provider, conn.user_id)
-    refresh = conn.refresh_token or (existing.refresh_token if existing else None)
+    # The stored refresh token is only kept when the same client issued it
+    # (or when the issuer was never recorded); carried over to a different
+    # client it would be useless.
+    refresh = conn.refresh_token
+    if not refresh and existing and existing.client_id in (None, conn.client_id):
+        refresh = existing.refresh_token
 
-    async with aiosqlite.connect(get_db_path()) as db:
+    db_path = get_db_path()
+    async with aiosqlite.connect(db_path) as db:
+        # The standalone MCP servers can refresh a token before the API has
+        # had a chance to migrate an older database.
+        await _ensure_columns(db, db_path)
         await db.execute(
             """
             INSERT INTO service_connections
                 (user_id, provider, account_email, account_name,
-                 access_token, refresh_token, expires_at, scopes, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 access_token, refresh_token, expires_at, scopes, client_id,
+                 updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(user_id, provider) DO UPDATE SET
                 account_email = excluded.account_email,
                 account_name  = excluded.account_name,
@@ -133,6 +179,7 @@ async def save_connection(conn: ServiceConnection) -> None:
                 refresh_token = excluded.refresh_token,
                 expires_at    = excluded.expires_at,
                 scopes        = excluded.scopes,
+                client_id     = excluded.client_id,
                 updated_at    = CURRENT_TIMESTAMP
             """,
             (
@@ -144,6 +191,7 @@ async def save_connection(conn: ServiceConnection) -> None:
                 encrypt(refresh) if refresh else None,
                 conn.expires_at,
                 conn.scopes,
+                conn.client_id,
             ),
         )
         await db.commit()
@@ -213,17 +261,33 @@ async def list_connected_providers() -> List[str]:
     return [r[0] for r in rows]
 
 
-async def delete_connections_for_provider(provider: str) -> int:
+async def delete_connections_for_provider(
+    provider: str, client_id: str | None = None
+) -> int:
     """Remove every user's connection to a provider.  Returns the row count.
 
     Used when the provider's application credentials are cleared: without them
     the stored tokens can no longer be refreshed, so keeping them would only
     show a connection that silently fails.
+
+    With ``client_id`` only the connections that client issued are removed
+    (together with those whose issuer was never recorded); a connection made
+    through another client, such as NOVA's built-in one, is still refreshable
+    and stays.
     """
-    async with aiosqlite.connect(get_db_path()) as db:
-        cursor = await db.execute(
-            "DELETE FROM service_connections WHERE provider = ?", (provider,)
-        )
+    db_path = get_db_path()
+    async with aiosqlite.connect(db_path) as db:
+        await _ensure_columns(db, db_path)
+        if client_id is None:
+            cursor = await db.execute(
+                "DELETE FROM service_connections WHERE provider = ?", (provider,)
+            )
+        else:
+            cursor = await db.execute(
+                "DELETE FROM service_connections WHERE provider = ? "
+                "AND (client_id IS NULL OR client_id = ?)",
+                (provider, client_id),
+            )
         await db.commit()
         return cursor.rowcount
 

@@ -1,9 +1,14 @@
 """Static registry of the OAuth providers NOVA can connect to.
 
-Each :class:`OAuthProvider` describes everything needed to run the
-authorization-code flow against a service and to identify the account that
-granted access.  Client credentials are never stored here -- they are read
-from environment variables at call time (see ``.env.example``).
+Each :class:`OAuthProvider` describes everything needed to sign in to a
+service and to identify the account that granted access.
+
+NOVA signs in as a *public* client, so what ships here is at most a client
+**identifier** -- the ``DEFAULT_*_CLIENT_ID`` constants below.  An identifier
+is not a secret: it travels in every authorisation URL and proves nothing on
+its own.  What protects the flow is PKCE (Google, Microsoft) or the device
+flow (GitHub), neither of which needs a client secret.  No secret is ever
+stored in this file, in the repository or in a build.
 """
 
 from __future__ import annotations
@@ -17,6 +22,23 @@ from typing import Dict, List
 # server, which proxies /api to the API so the OAuth popup shares an origin
 # with the UI; deployments override it with their real domain.
 DEFAULT_PUBLIC_URL = "http://localhost:5173"
+
+# ── Built-in public client identifiers ───────────────────────
+# The applications NOVA is registered as with each provider, so a fresh
+# install can sign in without anyone visiting a developer console.  They are
+# deliberately empty until the applications are registered; until then a
+# provider without user-supplied credentials reports ``setup_required``.
+# Each one can be overridden at run time through the matching ``NOVA_*``
+# environment variable (see ``.env.example``).
+#
+# Only identifiers belong here.  Never add a client secret to this file.
+DEFAULT_GOOGLE_CLIENT_ID = ""
+DEFAULT_MICROSOFT_CLIENT_ID = ""
+DEFAULT_GITHUB_CLIENT_ID = ""
+
+#: Scopes asked for in the GitHub device flow.  An OAuth App honours them; a
+#: GitHub App ignores them and uses its configured permissions instead.
+GITHUB_DEVICE_SCOPES = ("repo", "read:user", "user:email")
 
 
 def get_public_url() -> str:
@@ -36,6 +58,17 @@ class OAuthProvider:
     client_id_env: str
     client_secret_env: str
     userinfo_url: str
+    #: Environment variable overriding the built-in public client id.
+    public_client_id_env: str = ""
+    #: Built-in public client id shipped with NOVA (empty = none registered).
+    default_public_client_id: str = ""
+    #: Environment variable holding an *optional* secret for the public
+    #: client.  Only Google needs this: its "Desktop app" clients are issued
+    #: a secret that Google documents as non-confidential.  Never required,
+    #: and never given a built-in default.
+    public_client_secret_env: str = ""
+    #: Device authorisation endpoint (RFC 8628); empty when unsupported.
+    device_code_url: str = ""
     #: Extra query params appended to the authorization request.
     extra_authorize_params: Dict[str, str] = field(default_factory=dict)
     #: Whether the provider can issue refresh tokens.
@@ -51,6 +84,23 @@ class OAuthProvider:
     def redirect_uri(self) -> str:
         """Redirect URI to register in the provider's developer console."""
         return f"{get_public_url()}/api/v1/connections/{self.id}/callback"
+
+    @property
+    def public_client_id(self) -> str:
+        """The public client id to sign in with, or ``""`` when there is none.
+
+        Read at call time so an override in the environment applies without
+        a restart of whichever process imported this module first.
+        """
+        override = os.getenv(self.public_client_id_env, "") if self.public_client_id_env else ""
+        return (override or self.default_public_client_id).strip()
+
+    @property
+    def public_client_secret(self) -> str:
+        """Optional non-confidential secret of the public client (``""`` if none)."""
+        if not self.public_client_secret_env:
+            return ""
+        return os.getenv(self.public_client_secret_env, "").strip()
 
     @property
     def scope_string(self) -> str:
@@ -77,6 +127,9 @@ GOOGLE = OAuthProvider(
     client_id_env="GOOGLE_CLIENT_ID",
     client_secret_env="GOOGLE_CLIENT_SECRET",
     userinfo_url="https://openidconnect.googleapis.com/v1/userinfo",
+    public_client_id_env="NOVA_GOOGLE_CLIENT_ID",
+    default_public_client_id=DEFAULT_GOOGLE_CLIENT_ID,
+    public_client_secret_env="NOVA_GOOGLE_CLIENT_SECRET",
     # access_type=offline + prompt=consent are required to receive a refresh
     # token; without them Google only returns one on the very first consent.
     extra_authorize_params={
@@ -111,6 +164,10 @@ MICROSOFT = OAuthProvider(
     client_id_env="MICROSOFT_CLIENT_ID",
     client_secret_env="MICROSOFT_CLIENT_SECRET",
     userinfo_url="https://graph.microsoft.com/v1.0/me",
+    # No secret variable on purpose: a Microsoft public client that sends a
+    # secret is rejected, so there is nothing to configure.
+    public_client_id_env="NOVA_MICROSOFT_CLIENT_ID",
+    default_public_client_id=DEFAULT_MICROSOFT_CLIENT_ID,
     console_url="https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps",
     # Registration is scriptable through the Azure CLI, but not callable from
     # here without the operator's Azure credentials.
@@ -130,6 +187,9 @@ GITHUB = OAuthProvider(
     client_id_env="GITHUB_CLIENT_ID",
     client_secret_env="GITHUB_CLIENT_SECRET",
     userinfo_url="https://api.github.com/user",
+    public_client_id_env="NOVA_GITHUB_CLIENT_ID",
+    default_public_client_id=DEFAULT_GITHUB_CLIENT_ID,
+    device_code_url="https://github.com/login/device/code",
     console_url="https://github.com/settings/apps",
     # The app-manifest flow lets NOVA register the GitHub App in one click and
     # receive the credentials back automatically.

@@ -4,14 +4,20 @@ Manages OAuth 2.0 connections to third-party services (Google, Microsoft,
 GitHub) so that the agent can act on the user's behalf through the
 provider-specific MCP servers in ``nova_mcp/servers/``.
 
+Signing in needs no setup: NOVA ships public client identifiers and uses
+flows that work without a client secret (PKCE for Google and Microsoft, the
+device flow for GitHub), so nothing secret is distributed.  A user can still
+register their own application, and it then takes precedence.
+
 Responsibilities are split across:
 
-- ``providers``   -- static registry of supported OAuth providers
-- ``credentials`` -- the OAuth *app* client id/secret (database or env)
+- ``providers``   -- static registry of providers and built-in client ids
+- ``credentials`` -- which client to sign in as (database, env or built-in)
 - ``crypto``      -- symmetric encryption for secrets at rest
 - ``store``       -- SQLite persistence + automatic access-token refresh
-- ``oauth``       -- authorization URL building and code/refresh exchanges
-- ``github_app``  -- one-click GitHub App registration via manifest
+- ``oauth``       -- PKCE authorisation URLs and code/refresh exchanges
+- ``device``      -- device authorisation flow (GitHub)
+- ``github_app``  -- optional GitHub App registration via manifest
 
 Typical use from an MCP server::
 
