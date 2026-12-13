@@ -23,7 +23,8 @@ logger = structlog.stdlib.get_logger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["projects"])
 
 _SESSION_ID = r"^[A-Za-z0-9_:-]{1,160}$"
-_COLOR = r"^#[0-9a-fA-F]{6}$"
+# A named colour from the interface palette ("green", "teal") or a hex value.
+_COLOR = r"^(#[0-9a-fA-F]{6}|[a-z]{3,12})$"
 
 
 class ProjectCreate(BaseModel):

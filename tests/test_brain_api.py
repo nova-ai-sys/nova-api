@@ -193,7 +193,7 @@ def test_project_lifecycle(client):
 def test_invalid_projects_are_rejected(client):
     assert client.post("/api/v1/projects", json={"name": ""}).status_code == 422
     assert client.post("/api/v1/projects", json={"name": "   "}).status_code == 422
-    assert client.post("/api/v1/projects", json={"name": "x", "color": "red"}).status_code == 422
+    assert client.post("/api/v1/projects", json={"name": "x", "color": "not a colour"}).status_code == 422
 
 
 def test_documents_are_uploaded_listed_and_deleted_per_project(client):
@@ -251,3 +251,13 @@ def test_deleting_a_chat_reports_what_was_forgotten(client):
 def test_scan_status_says_whether_a_check_is_running(client):
     response = client.get("/api/v1/brain/reviews/scan")
     assert response.status_code == 200 and response.json() == {"running": False}
+
+
+def test_a_project_takes_a_named_colour_or_a_hex_one(client):
+    named = client.post("/api/v1/projects", json={"name": "Named", "color": "green"})
+    assert named.status_code == 200 and named.json()["color"] == "green"
+    hexed = client.post("/api/v1/projects", json={"name": "Hex", "color": "#22c55e"})
+    assert hexed.status_code == 200
+    assert client.post("/api/v1/projects", json={"name": "Bad", "color": "url(x)"}).status_code == 422
+    changed = client.patch(f"/api/v1/projects/{named.json()['id']}", json={"color": "teal"})
+    assert changed.status_code == 200 and changed.json()["color"] == "teal"
