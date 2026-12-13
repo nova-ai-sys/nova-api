@@ -77,10 +77,11 @@ async def test_a_service_that_can_be_signed_into_gets_a_card(monkeypatch):
     assert len(pending()) == 1
 
 
-async def test_a_service_nobody_set_up_gets_an_explanation_and_no_card():
+async def test_a_service_nobody_set_up_gets_a_card_that_leads_to_the_setup():
     reply = await chat_tools.connect_service.ainvoke({"service": "google"})
-    assert reply.startswith("SETUP_REQUIRED") and "one-time setup" in reply
-    assert pending() == []
+    assert reply.startswith("SETUP_CARD_SHOWN") and "one-time setup" in reply
+    (action,) = pending()
+    assert action["args"] == {"provider": "google", "label": "Google", "sign_in": "setup_required"}
 
 
 async def test_a_connected_service_needs_no_card():

@@ -87,8 +87,9 @@ async def connect_service(service: str) -> str:
     """Offer the user a card to connect one of their accounts, right in the chat.
 
     Call this when the user asks for something that needs a service marked
-    NOT CONNECTED (their email, calendar, files, repositories). Do not send
-    them to a settings panel instead.
+    NOT CONNECTED or NOT AVAILABLE (their email, calendar, files,
+    repositories). A card exists only if this tool says so: never mention a
+    card without calling it.
 
     Args:
         service: "google", "microsoft" or "github".
@@ -107,16 +108,21 @@ async def connect_service(service: str) -> str:
     sign_in, account = await _connection_state(provider_id)
     if account:
         return f"ALREADY_CONNECTED: {label} is connected as {account}. Use its tools directly."
-    if sign_in == "setup_required":
-        return (
-            f"SETUP_REQUIRED: {label} cannot be connected from the chat yet. This "
-            f"NOVA needs a one-time setup for {label} first, in the Connections "
-            f"page (\"Advanced: use your own app\"). Tell the user that, in their "
-            f"own language and in one or two sentences. No card was shown."
-        )
     action = _pending(CONNECT, {"provider": provider_id}) or actions.record(
         CONNECT, {"provider": provider_id, "label": label, "sign_in": sign_in}
     )
+    if sign_in == "setup_required":
+        # Nothing to sign in with yet: the card takes them to the one-time
+        # setup instead of offering a button that could not work.
+        return (
+            f"SETUP_CARD_SHOWN: {label} cannot be signed into from the chat yet, "
+            f"because this NOVA needs a one-time setup for {label} first. The "
+            f"user now sees a card that takes them to the Connections page to "
+            f"do it. Tell them that in one or two sentences, in their own "
+            f"language. Nothing is connected and what they asked for has not "
+            f"been done. Do not call any other tool now.\n"
+            f"[action id: {action['id']}]"
+        )
     return (
         f"CONNECT_CARD_SHOWN: the user now sees a card with a button to sign in "
         f"with {label}. Nothing is connected yet and what they asked for has not "
@@ -154,7 +160,8 @@ async def create_automation(task: str, when: str) -> str:
 
     Args:
         task: What NOVA should do each time, in the user's own words and
-            language, without the schedule ("summarise my inbox").
+            language, without the schedule ("summarise my inbox"). Keep a
+            reminder a reminder: "remind me to call Ana", not "call Ana".
         when: The schedule exactly as the user said it ("every Monday at 8",
             "mañana a las 10", "cada día laborable a las 9").
     """

@@ -52,7 +52,8 @@ async def build_services_block(user_id: str | None = None) -> str:
                 lines.append(
                     f"- {provider.label}: NOT AVAILABLE — this NOVA install has "
                     f"not registered a {provider.label} application yet, so it "
-                    f"cannot be connected at all right now."
+                    f"cannot be signed into yet. If the user needs it, call "
+                    f"connect_service(\"{provider.id}\") to show them the setup card."
                 )
                 continue
 
@@ -64,7 +65,8 @@ async def build_services_block(user_id: str | None = None) -> str:
             else:
                 lines.append(
                     f"- {provider.label}: NOT CONNECTED — the user has not "
-                    f"signed in yet."
+                    f"signed in yet. If the user needs it, call "
+                    f"connect_service(\"{provider.id}\") to show them the sign-in card."
                 )
     except Exception:
         logger.warning("could not build services context", exc_info=True)
@@ -77,14 +79,12 @@ async def build_services_block(user_id: str | None = None) -> str:
         "service you have NO tools at all.",
         "- Never invent, guess or improvise a tool name. If no tool exists for "
         "what the user asked, do not attempt a call: answer directly instead.",
-        "- When the user asks for something in a service that is NOT CONNECTED, "
-        "call connect_service with that service: the user then sees a card in "
-        "this chat to sign in. Say in one sentence that they can connect it "
-        "there and that you will carry on afterwards. Do not send them to the "
-        "connections panel for this.\n"
-        "- When the service is NOT AVAILABLE, give one short answer: it cannot "
-        "be connected yet because this NOVA needs a one-time setup for it in "
-        "the connections panel in the sidebar.\n"
+        "- When the user asks for something in a service that is NOT CONNECTED "
+        "or NOT AVAILABLE (send an email, read a calendar, list repositories…), "
+        "your FIRST step is a tool call to connect_service with that service. "
+        "Do not answer in text first. Then do what the tool's answer says. A "
+        "card exists only after that call, so never mention connecting without "
+        "making it.\n"
         "- Never claim to have sent, read, created or changed anything in a "
         "service that is not CONNECTED, and do not ask the user for more "
         "details about a request you cannot carry out yet.",
