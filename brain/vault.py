@@ -8,13 +8,18 @@ overwritten if the file changed after NOVA read it: the caller gets a
 
 from __future__ import annotations
 
+import errno
 import os
 import tempfile
 from pathlib import Path
 from typing import Any, Iterator
 
+import structlog
+
 from brain.note import Note, NoteType
 from brain.paths import OutsideBrain, brain_root, relative_path, resolve_in_brain
+
+logger = structlog.stdlib.get_logger(__name__)
 
 #: Top-level areas of the brain. ``projects/<name>/`` holds one area per project.
 LAYOUT = ("memories", "conversations", "projects", "context", "reviews")
@@ -73,9 +78,21 @@ class Vault:
         try:
             stat = file.stat()
             text = file.read_text(encoding="utf-8", errors="replace")
-        except (FileNotFoundError, IsADirectoryError):
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             raise NoteNotFound(path) from None
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:
+                raise NoteNotFound(path) from None
+            raise
         return Note.parse(relative_path(file), text, mtime_ns=stat.st_mtime_ns)
+
+    def stat(self, path: str) -> tuple[int, int]:
+        """``(modified, size)`` of a note, cheap enough to ask of every note."""
+        try:
+            info = self._file(path).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            raise NoteNotFound(path) from None
+        return info.st_mtime_ns, info.st_size
 
     def paths(self, project: str | None = None) -> Iterator[str]:
         """Vault-relative paths of every note, optionally of one project area."""
@@ -95,6 +112,11 @@ class Vault:
             try:
                 yield self.read(path)
             except NoteNotFound:  # deleted while listing
+                continue
+            except Exception:  # noqa: BLE001
+                # One unreadable file (no permission, a broken name) must not
+                # hide every other note.
+                logger.warning("brain note unreadable", path=path, exc_info=True)
                 continue
 
     # ── Writing ──────────────────────────────────────────────────

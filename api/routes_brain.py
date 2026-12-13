@@ -7,6 +7,7 @@ a write that would overwrite a file changed since it was read answers 409.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Optional
 
 import structlog
@@ -15,8 +16,7 @@ from pydantic import BaseModel, Field
 
 from brain import review
 from brain.note import Note, NoteType
-from brain.paths import OutsideBrain, brain_root
-from brain.scrub import scrub
+from brain.paths import OutsideBrain, brain_root, relative_path, resolve_in_brain
 from brain.service import get_index, get_vault
 from brain.vault import NoteConflict, NoteNotFound
 
@@ -54,10 +54,46 @@ def _summary(note: Note) -> dict[str, Any]:
     }
 
 
+def _plain(value: Any, depth: int = 0) -> Any:
+    """``value`` as something JSON can carry, whatever a note's YAML held."""
+    if isinstance(value, (str, int, float, bool, type(None))):
+        if isinstance(value, float) and value != value or value in (float("inf"), float("-inf")):
+            return str(value)
+        return value[:4000] if isinstance(value, str) else value
+    if depth >= 4:
+        return "…"
+    if isinstance(value, dict):
+        return {str(k)[:200]: _plain(v, depth + 1) for k, v in list(value.items())[:100]}
+    if isinstance(value, (list, tuple, set)):
+        return [_plain(v, depth + 1) for v in list(value)[:100]]
+    if isinstance(value, bytes):
+        return "(binary)"
+    return str(value)[:4000]
+
+
 def _full(note: Note) -> dict[str, Any]:
-    meta = {k: (v if isinstance(v, (str, int, float, bool, list, dict, type(None))) else str(v))
-            for k, v in note.meta.items()}
-    return {**_summary(note), "meta": meta, "body": note.body, "mtime": str(note.mtime_ns or "")}
+    return {
+        **_summary(note),
+        "meta": _plain(note.meta),
+        "body": note.body,
+        "mtime": str(note.mtime_ns or ""),
+    }
+
+
+#: Notes NOVA always reads; they can be edited but not moved or removed.
+_PROTECTED = {"profile.md", "instructions.md"}
+
+
+def _is_protected(path: str) -> bool:
+    """Whether ``path`` names a protected note, however it is spelt.
+
+    ``./profile.md``, ``memories/../profile.md`` and, on a file system that
+    ignores case, ``Profile.md`` are all the same file.
+    """
+    try:
+        return relative_path(resolve_in_brain(path)).lower() in _PROTECTED
+    except (OutsideBrain, ValueError):
+        return False
 
 
 def _guard(exc: Exception) -> HTTPException:
@@ -70,6 +106,8 @@ def _guard(exc: Exception) -> HTTPException:
             status_code=409,
             detail="The note changed on disk since it was opened. Reload it and try again.",
         )
+    if isinstance(exc, (OSError, UnicodeError)):
+        return HTTPException(status_code=400, detail="That is not a usable note path")
     raise exc
 
 
@@ -97,18 +135,23 @@ async def list_notes(
     project: Optional[str] = Query(None, max_length=80),
     type: Optional[str] = Query(None, max_length=20),
 ) -> dict[str, Any]:
+    def collect() -> list[dict[str, Any]]:
+        notes = get_vault().notes(project=project)
+        return [_summary(n) for n in notes if not type or n.type.value == type]
+
     try:
-        notes = [n for n in get_vault().notes(project=project) if not type or n.type.value == type]
-    except OutsideBrain as exc:
+        # Reads every note: off the event loop, so a large vault does not
+        # freeze a chat that is streaming.
+        return {"notes": await asyncio.to_thread(collect)}
+    except (OutsideBrain, OSError, UnicodeError) as exc:
         raise _guard(exc)
-    return {"notes": [_summary(n) for n in notes]}
 
 
 @router.get("/note")
 async def read_note(path: str = Query(..., max_length=400)) -> dict[str, Any]:
     try:
         return _full(get_vault().read(path))
-    except (OutsideBrain, NoteNotFound) as exc:
+    except (OutsideBrain, NoteNotFound, OSError, UnicodeError) as exc:
         raise _guard(exc)
 
 
@@ -126,7 +169,9 @@ async def write_note(request: NoteWrite) -> dict[str, Any]:
                 raise NoteConflict(request.path)
         else:
             note = Note(path=request.path)
-        note.body = scrub(request.body)
+        # The user's own words are saved as written. Redaction is for text
+        # NOVA writes itself: applied here it ate ordinary prose and code.
+        note.body = request.body
         if request.meta is not None:
             # Identity and dates are NOVA's; everything else is the user's.
             kept = {k: note.meta[k] for k in ("id", "created") if k in note.meta}
@@ -134,7 +179,7 @@ async def write_note(request: NoteWrite) -> dict[str, Any]:
         if "type" not in note.meta:
             note.meta["type"] = _type_for(request.path).value
         saved = vault.write(note.stamp())
-    except (OutsideBrain, NoteNotFound, NoteConflict) as exc:
+    except (OutsideBrain, NoteNotFound, NoteConflict, OSError, UnicodeError) as exc:
         raise _guard(exc)
     await _sync()
     return _full(saved)
@@ -155,11 +200,11 @@ def _type_for(path: str) -> NoteType:
 
 @router.post("/note/rename")
 async def rename_note(request: NoteRename) -> dict[str, Any]:
-    if request.path in ("profile.md", "instructions.md"):
+    if _is_protected(request.path) or _is_protected(request.new_path):
         raise HTTPException(status_code=400, detail="This note cannot be renamed")
     try:
         note = get_vault().rename(request.path, request.new_path)
-    except (OutsideBrain, NoteNotFound, NoteConflict) as exc:
+    except (OutsideBrain, NoteNotFound, NoteConflict, OSError, UnicodeError) as exc:
         raise _guard(exc)
     await _sync()
     return _full(note)
@@ -167,11 +212,11 @@ async def rename_note(request: NoteRename) -> dict[str, Any]:
 
 @router.delete("/note")
 async def delete_note(path: str = Query(..., max_length=400)) -> dict[str, bool]:
-    if path in ("profile.md", "instructions.md"):
+    if _is_protected(path):
         raise HTTPException(status_code=400, detail="This note cannot be deleted")
     try:
         get_vault().delete(path)
-    except (OutsideBrain, NoteNotFound) as exc:
+    except (OutsideBrain, NoteNotFound, OSError, UnicodeError) as exc:
         raise _guard(exc)
     await _sync()
     return {"deleted": True}
@@ -183,8 +228,8 @@ async def delete_note(path: str = Query(..., max_length=400)) -> dict[str, bool]
 @router.get("/graph")
 async def graph(project: Optional[str] = Query(None, max_length=80)) -> dict[str, Any]:
     try:
-        return get_vault().graph(project=project)
-    except OutsideBrain as exc:
+        return await asyncio.to_thread(get_vault().graph, project)
+    except (OutsideBrain, OSError, UnicodeError) as exc:
         raise _guard(exc)
 
 

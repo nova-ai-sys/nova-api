@@ -36,7 +36,10 @@ def brain_root() -> Path:
     """The vault: the folder of Markdown notes."""
     root = sys_root() / "brain"
     root.mkdir(parents=True, exist_ok=True)
-    return root
+    # Resolved, so a brain that is a link to another folder (an existing
+    # Obsidian vault, a synced drive) is the folder every path is checked
+    # against.
+    return root.resolve()
 
 
 def index_root() -> Path:
@@ -49,6 +52,8 @@ def index_root() -> Path:
 def resolve_in_brain(path: str) -> Path:
     """Resolve a vault-relative ``path``, or raise :class:`OutsideBrain`."""
     root = brain_root()
+    if "\x00" in path:
+        raise OutsideBrain("That is not a path inside the brain")
     candidate = Path(path or ".")
     if candidate.is_absolute() or path.startswith("~"):
         raise OutsideBrain(f"'{path}' is not a path inside the brain")

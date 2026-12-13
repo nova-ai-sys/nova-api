@@ -17,7 +17,7 @@ from typing import Any
 
 import structlog
 
-from brain.note import Note, NoteType
+from brain.note import NOVA_SECTION_END, Note, NoteType
 from brain.paths import index_root
 from brain.vault import NoteNotFound, Vault
 from memory.rag.keyword import BM25Index, reciprocal_rank_fusion
@@ -35,7 +35,7 @@ ALWAYS_ON = (NoteType.PROFILE.value, NoteType.INSTRUCTIONS.value)
 
 
 def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
 def chunk_text(text: str) -> list[str]:
@@ -47,6 +47,17 @@ def chunk_text(text: str) -> list[str]:
         separators=["\n## ", "\n### ", "\n\n", "\n", ". ", " ", ""],
     )
     return [chunk for chunk in splitter.split_text(text) if chunk.strip()]
+
+
+def _searchable(note: Note) -> str:
+    """The text of ``note`` that search should find.
+
+    Of a ruling, only the user's comment: the part under "Settles" lists what
+    the ruling replaced, and must not come back labelled as the ruling.
+    """
+    if note.type is NoteType.RESOLUTION:
+        return note.body.split("\n## Settles", 1)[0]
+    return note.body.replace(NOVA_SECTION_END, "")
 
 
 class BrainIndex:
@@ -81,14 +92,14 @@ class BrainIndex:
 
     # ── State ────────────────────────────────────────────────────
 
-    def _load_state(self) -> dict[str, str]:
+    def _load_state(self) -> dict[str, Any]:
         try:
             data = json.loads(self._state_file.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
         except (FileNotFoundError, json.JSONDecodeError):
             return {}
 
-    def _save_state(self, state: dict[str, str]) -> None:
+    def _save_state(self, state: dict[str, Any]) -> None:
         tmp = self._state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(state), encoding="utf-8")
         tmp.replace(self._state_file)
@@ -107,13 +118,29 @@ class BrainIndex:
                 del state[path]
                 removed += 1
 
+            touched = False
             for path in sorted(on_disk):
                 try:
+                    # Unchanged since last time, by date and size: not even
+                    # read. This is what keeps a sync of a large vault cheap.
+                    modified, size = self.vault.stat(path)
+                    known = state.get(path)
+                    if isinstance(known, dict) and known.get("m") == modified and known.get("s") == size:
+                        continue
                     note = self.vault.read(path)
+                    digest = _digest(note.to_text())
                 except NoteNotFound:
                     continue
-                digest = _digest(note.to_text())
-                if state.get(path) == digest:
+                except Exception:  # noqa: BLE001
+                    # One file that cannot be read or understood is skipped;
+                    # the rest of the brain is still indexed.
+                    logger.warning("brain note skipped", path=path, exc_info=True)
+                    continue
+                entry = {"d": digest, "m": modified, "s": size}
+                previous = known.get("d") if isinstance(known, dict) else known
+                if previous == digest:
+                    state[path] = entry  # touched or first seen by date: same text
+                    touched = True
                     continue
                 try:
                     await self._index(note)
@@ -122,9 +149,11 @@ class BrainIndex:
                     # note unrecorded so the next sync tries it again.
                     logger.warning("brain note not indexed", path=path, exc_info=True)
                     continue
-                state[path] = digest
+                state[path] = entry
                 changed += 1
 
+            if touched and not (changed or removed):
+                self._save_state(state)
             if changed or removed:
                 self._save_state(state)
                 self._keyword = None
@@ -143,15 +172,18 @@ class BrainIndex:
         return await self.sync()
 
     async def _index(self, note: Note) -> None:
-        self._drop(note.path)
-        chunks = chunk_text(note.body)
+        chunks = chunk_text(_searchable(note))
         if not chunks:
+            self._drop(note.path)
             return
         # The title goes in front of each chunk for the embedding only, so a
         # short note is found by what it is about as well as by what it says.
         vectors = await self._embedder().aembed_documents(
             [f"{note.title}\n\n{chunk}" for chunk in chunks]
         )
+        # Only now, with the new vectors in hand: if embedding failed above,
+        # the note is still found by what it said before.
+        self._drop(note.path)
         meta = {
             "path": note.path,
             "title": note.title,

@@ -23,6 +23,16 @@ _WIKILINK = re.compile(r"!?\[\[([^\[\]|#\n]+)(?:#[^\[\]|\n]*)?(?:\|[^\[\]\n]*)?\
 _FENCE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
 
 
+#: Front matter longer than this is not parsed: it is not front matter.
+_MAX_FRONT_MATTER = 64_000
+
+
+#: The line that ends the part of a conversation note NOVA writes. It is an
+#: Obsidian comment, so the reading view hides it. Whatever the user adds
+#: below it is theirs and is kept when NOVA writes the conversation up again.
+NOVA_SECTION_END = "%% NOVA writes the summary above. Notes you add below this line are kept. %%"
+
+
 class NoteType(str, Enum):
     PROFILE = "profile"
     INSTRUCTIONS = "instructions"
@@ -64,14 +74,26 @@ class Note:
 
     # ── Front matter NOVA relies on ──────────────────────────────
 
+    def _scalar(self, key: str) -> str:
+        """A front-matter value as text, if it is a plain word or number.
+
+        A hand-written note can put anything there -- a list, a mapping, a
+        YAML alias that expands to gigabytes -- and none of that is an id, a
+        type or a title.
+        """
+        value = self.meta.get(key)
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            return ""
+        return str(value)[:500]
+
     @property
     def id(self) -> str:
-        return str(self.meta.get("id") or "")
+        return self._scalar("id")
 
     @property
     def type(self) -> NoteType:
         try:
-            return NoteType(str(self.meta.get("type", "note")))
+            return NoteType(self._scalar("type") or "note")
         except ValueError:
             return NoteType.NOTE
 
@@ -83,8 +105,8 @@ class Note:
 
     @property
     def title(self) -> str:
-        if self.meta.get("title"):
-            return str(self.meta["title"])
+        if self._scalar("title"):
+            return self._scalar("title")
         for line in self.body.splitlines():
             if line.startswith("# "):
                 return line[2:].strip()
@@ -116,10 +138,13 @@ class Note:
         match = _FRONT_MATTER.match(text)
         if match:
             try:
-                loaded = yaml.safe_load(match.group(1))
-            except yaml.YAMLError:
+                loaded = yaml.safe_load(match.group(1)) if len(match.group(1)) <= _MAX_FRONT_MATTER else None
+            except Exception:  # noqa: BLE001
+                # Not only YAMLError: an impossible date raises ValueError and
+                # deep nesting RecursionError. Whatever it is, the note is
+                # still a note -- read it as plain text.
                 loaded = None
-            if isinstance(loaded, dict):
+            if isinstance(loaded, dict) and all(isinstance(k, str) for k in loaded):
                 meta = loaded
                 body = text[match.end():]
         return cls(path=path, body=body.lstrip("\n"), meta=meta, mtime_ns=mtime_ns)
@@ -128,7 +153,13 @@ class Note:
         body = self.body.rstrip("\n") + "\n"
         if not self.meta:
             return body
-        front = yaml.safe_dump(
-            self.meta, sort_keys=False, allow_unicode=True, default_flow_style=False
-        )
+        try:
+            front = yaml.safe_dump(
+                self.meta, sort_keys=False, allow_unicode=True, default_flow_style=False
+            )
+        except Exception:  # noqa: BLE001 - a value YAML cannot write back
+            front = yaml.safe_dump(
+                {k: v for k, v in self.meta.items() if isinstance(v, (str, int, float, bool))},
+                sort_keys=False, allow_unicode=True, default_flow_style=False,
+            )
         return f"---\n{front}---\n\n{body}"

@@ -82,11 +82,55 @@ def test_paths_outside_the_brain_are_rejected(client, path):
     assert client.delete(f"{B}/note", params={"path": path}).status_code == 400
 
 
-def test_secrets_typed_into_a_note_are_redacted(client):
-    saved = client.put(f"{B}/note", json={
-        "path": "memories/keys.md", "body": "token ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
-    }).json()
-    assert "ghp_" not in saved["body"]
+def test_what_the_user_types_into_a_note_is_saved_as_written(client):
+    body = "The secret is that she never liked him.\ntoken = client.fetch_token(url)\npassword: hunter2pass"
+    saved = client.put(f"{B}/note", json={"path": "memories/keys.md", "body": body}).json()
+    assert saved["body"].strip() == body
+
+
+def test_protected_notes_cannot_be_reached_by_another_spelling(client):
+    for path in ("./profile.md", "memories/../instructions.md", "Profile.md", "INSTRUCTIONS.md"):
+        assert client.delete(f"{B}/note", params={"path": path}).status_code in (400, 404), path
+        moved = client.post(f"{B}/note/rename", json={"path": path, "new_path": "memories/x.md"})
+        assert moved.status_code in (400, 404), path
+    assert client.post(
+        f"{B}/note/rename", json={"path": "memories/none.md", "new_path": "./profile.md"}
+    ).status_code == 400
+    assert client.get(f"{B}/note", params={"path": "profile.md"}).status_code == 200
+    assert client.get(f"{B}/note", params={"path": "instructions.md"}).status_code == 200
+
+
+def test_a_note_with_broken_front_matter_does_not_break_the_brain(client):
+    from brain.paths import brain_root
+
+    root = brain_root()
+    (root / "memories").mkdir(exist_ok=True)
+    (root / "memories" / "bad-date.md").write_text("---\ndue: 2026-02-30\n---\n\nStill a note.\n")
+    (root / "memories" / "deep.md").write_text("---\na: " + "[" * 3000 + "]" * 3000 + "\n---\n\nDeep.\n")
+    (root / "memories" / "odd.md").write_text(
+        "---\ntitle: [a, b]\ntype: {x: 1}\nid: !!binary aGVsbG8=\nblob: {k: !!binary aGVsbG8=}\nsize: big\n---\n\nOdd.\n"
+    )
+    (root / "memories" / "good.md").write_text("A good note about tulips.\n")
+    listed = client.get(f"{B}/notes")
+    assert listed.status_code == 200
+    assert {"memories/bad-date.md", "memories/deep.md", "memories/odd.md", "memories/good.md"} <= {
+        n["path"] for n in listed.json()["notes"]
+    }
+    assert client.get(f"{B}/graph").status_code == 200
+    for name in ("bad-date", "deep", "odd"):
+        got = client.get(f"{B}/note", params={"path": f"memories/{name}.md"})
+        assert got.status_code == 200, name
+    assert client.get(f"{B}/note", params={"path": "memories/odd.md"}).json()["title"] == "odd"
+    assert client.post(f"{B}/reindex").status_code == 200
+    found = client.get(f"{B}/search", params={"q": "tulips"}).json()["results"]
+    assert [r["path"] for r in found][:1] == ["memories/good.md"]
+
+
+def test_paths_that_no_file_system_accepts_answer_400_or_404(client):
+    assert client.get(f"{B}/note", params={"path": "memories/a\x00b.md"}).status_code == 400
+    long = "memories/" + "a" * 300 + ".md"
+    assert client.get(f"{B}/note", params={"path": long}).status_code in (400, 404)
+    assert client.put(f"{B}/note", json={"path": long, "body": "x"}).status_code == 400
 
 
 def test_rename_delete_and_protected_notes(client):
