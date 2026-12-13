@@ -177,6 +177,12 @@ async def confirm(action_id: str) -> dict:
     action = _claim(action_id)
     fn = _registry.get(action["tool"])
     if fn is None:
+        # The cards that ask the user a question in the chat (connect an
+        # account, create an automation) are confirmed here too.
+        from agent import chat_tools
+
+        fn = chat_tools.CONFIRMERS.get(action["tool"])
+    if fn is None:
         return _resolve(action_id, "failed", f"The tool {action['tool']} is no longer available.")
     try:
         result = await fn(**action["args"])

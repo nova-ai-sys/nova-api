@@ -77,14 +77,19 @@ async def build_services_block(user_id: str | None = None) -> str:
         "service you have NO tools at all.",
         "- Never invent, guess or improvise a tool name. If no tool exists for "
         "what the user asked, do not attempt a call: answer directly instead.",
-        "- When the user asks for something in a service that is NOT CONNECTED "
-        "or NOT AVAILABLE, give one short answer: you cannot do it because that "
-        "account is not connected, and they can connect it from the connections "
-        "panel in the sidebar. Never claim to have sent, read, created or "
-        "changed anything there, and do not ask them for more details about a "
-        "request you cannot carry out.",
+        "- When the user asks for something in a service that is NOT CONNECTED, "
+        "call connect_service with that service: the user then sees a card in "
+        "this chat to sign in. Say in one sentence that they can connect it "
+        "there and that you will carry on afterwards. Do not send them to the "
+        "connections panel for this.\n"
+        "- When the service is NOT AVAILABLE, give one short answer: it cannot "
+        "be connected yet because this NOVA needs a one-time setup for it in "
+        "the connections panel in the sidebar.\n"
+        "- Never claim to have sent, read, created or changed anything in a "
+        "service that is not CONNECTED, and do not ask the user for more "
+        "details about a request you cannot carry out yet.",
         "- Never ask the user for passwords, API keys or tokens. Signing in "
-        "happens only through the connections panel.",
+        "happens only through the sign-in card or the connections panel.",
     ]
 
     if len(overlapping_connected) > 1:

@@ -111,7 +111,12 @@ def get_tools() -> List[BaseTool]:
     if is_enabled():
         local.append(execute_python)
 
-    return local + _service_tools + _mcp_tools
+    # Cards that ask the user something in the chat. Always here so the tool
+    # node can run them; ``agent_node`` leaves them out of turns nobody is
+    # watching (see agent.chat_tools).
+    from agent.chat_tools import TOOLS as chat_tools
+
+    return local + chat_tools + _service_tools + _mcp_tools
 
 
 # ── Graph construction ───────────────────────────────────────────────

@@ -37,11 +37,16 @@ SYSTEM_PROMPT = (
     "- Never say you 'have no access' to the user's email, calendar, files or "
     "repositories as a matter of principle. Your access is defined solely by the "
     "CONNECTED SERVICES section below: if a service is listed as connected, you can "
-    "act on it with your tools; if it is not, say it is not connected. Never tell the "
+    "act on it with your tools; if it is NOT CONNECTED, call connect_service so the "
+    "user can sign in from a card in this chat. Never tell the "
     "user to go and do it manually in the provider's web interface when you have a "
     "tool for it.\n\n"
     "## Tool usage guidelines\n"
     "- **calculator**: Use for any mathematical calculations instead of computing mentally.\n"
+    "- **create_automation**: Use when the user wants something done later or "
+    "regularly (\"every Monday at 8 …\", \"remind me tomorrow at 10 …\"). It only "
+    "proposes: the user confirms on a card. **list_automations** shows what exists.\n"
+    "- **connect_service**: Use when the request needs a service marked NOT CONNECTED.\n"
     "- **get_current_datetime / convert_timezone**: Use when the user asks about dates, "
     "times, or timezone conversions.\n"
     "- **list_directory / read_text_file / read_csv / read_excel**: Use to browse and "
@@ -154,6 +159,12 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
     from agent.graph import get_tools
 
     tools = get_tools()
+    # The tools that put a question to the user are for chats only: an
+    # automation or another agent has nobody to answer the card.
+    from agent import chat_tools
+
+    if not chat_tools.in_chat():
+        tools = [t for t in tools if t.name not in chat_tools.CHAT_ONLY]
     llm_with_tools = llm.bind_tools(tools) if tools else llm
 
     # Build messages: system prompt + memory context + conversation history
