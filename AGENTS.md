@@ -21,7 +21,8 @@ create or delete wait for the user's confirmation (`agent/actions.py`).
 - `nova_mcp/` - MCP server/client and the Google/Microsoft/GitHub servers
 - `nova_a2a/` - Multi-agent orchestration (planner, executor, workers, A2A)
 - `connections/` - OAuth connections to Google, Microsoft and GitHub
-- `memory/` - Conversation and episodic memory, plus the hybrid RAG pipeline
+- `brain/` - NOVA's memory: a vault of linked Markdown notes (`nova-sys/brain`), its search index, recall, the write-up of conversations, projects, documents and the review panel
+- `memory/` - The SQLite database for application state (projects, reviews) and BM25 keyword search
 - `scheduler/` - APScheduler automations
 - `evals/` - Behavioural evals against a real model (not part of the test suite)
 - `tests/` - Python pytest tests

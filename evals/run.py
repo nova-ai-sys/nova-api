@@ -84,6 +84,29 @@ def _check(case: dict, outcome: dict) -> list[str]:
 
 # ── One turn ──────────────────────────────────────────────────────────
 
+async def _seed_brain(case: dict) -> None:
+    """Reset the brain and write the case's notes, as if learnt in earlier chats."""
+    import shutil
+
+    from brain import Note, NoteType
+    from brain.paths import brain_root
+    from brain.service import current_project, get_index, get_vault
+
+    for child in brain_root().iterdir():
+        shutil.rmtree(child) if child.is_dir() else child.unlink()
+    vault = get_vault()
+    for path, body in (case.get("brain") or {}).items():
+        kind = {"profile.md": NoteType.PROFILE, "instructions.md": NoteType.INSTRUCTIONS}.get(path)
+        if kind is None and path.startswith("reviews/"):
+            kind = NoteType.RESOLUTION
+        if kind is None:
+            kind = NoteType.CONVERSATION if "conversations/" in path else (
+                NoteType.DOCUMENT if "/documents/" in path else NoteType.MEMORY)
+        vault.write(Note(path=path, body=body).stamp(kind), force=True)
+    current_project.set(case.get("project"))
+    await get_index().sync()
+
+
 async def _run_case(case: dict, workspace: Path) -> dict:
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -96,6 +119,7 @@ async def _run_case(case: dict, workspace: Path) -> dict:
     for name, content in (case.get("files") or {}).items():
         (workspace / name).write_text(content, encoding="utf-8")
 
+    await _seed_brain(case)
     actions.current_session.set(f"eval-{uuid.uuid4().hex[:8]}")
     state = {
         "messages": [HumanMessage(content=case["prompt"])],
@@ -148,6 +172,9 @@ async def _main(args: argparse.Namespace) -> int:
         print(f"could not load model {args.model}")
         return 2
     await init_memory()
+    from connections import init_connections_db
+
+    await init_connections_db()
     workspace = workspace_root()
     settings = llm.get_settings()
     model = f"{settings.get('provider')}:{settings.get('model_name')}"

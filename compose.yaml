@@ -27,10 +27,15 @@ services:
       CODE_EXEC_MODE: sandbox
       NOVA_SANDBOX_URL: http://sandbox:8080
       NOVA_WORKSPACE_DIR: /workspace
+      NOVA_SYS_DIR: /nova-sys
       NOVA_PUBLIC_URL: ${NOVA_PUBLIC_URL:-http://localhost:5173}
     volumes:
       - ${NOVA_DATA_DIR:-./data}:/app/data
       - ${NOVA_WORKSPACE:-${HOME}/NOVA}:/workspace:ro
+      # The brain: the same folder NOVA uses natively, so notes edited in
+      # Obsidian on this machine are the ones the container reads. The code
+      # sandbox does not get it.
+      - ${NOVA_SYS_DIR:-../nova-sys}:/nova-sys
     extra_hosts:
       - host.docker.internal:host-gateway
     networks: [default, sandbox]

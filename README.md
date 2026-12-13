@@ -15,7 +15,7 @@ The agent core and REST API of **Neural Orchestration & Virtual Agent**
 ## What this is
 
 The brain of NOVA: the agent loop, the multi-agent orchestrator, the tools,
-memory and RAG, the scheduler, and the API the web UI talks to.
+the brain (memory as Markdown notes), the scheduler, and the API the web UI talks to.
 
 It runs **on your own machine, against your own Ollama**. There is no hosted
 NOVA and no account to create.
@@ -27,7 +27,7 @@ and the embedding model pulled:
 
 ```bash
 ollama pull qwen3:8b            # chat
-ollama pull nomic-embed-text    # embeddings for RAG
+ollama pull nomic-embed-text    # embeddings for the brain
 ```
 
 **With Docker** (API, web UI and code sandbox; clone

@@ -18,7 +18,7 @@ dev: ## Run the API and the web UI natively, together (Ctrl+C stops both)
 	@./scripts/dev.sh
 
 up: ## Build and start NOVA in containers (API, UI on :5173, code sandbox)
-	@mkdir -p "$${NOVA_WORKSPACE:-$$HOME/NOVA}" data
+	@mkdir -p "$${NOVA_WORKSPACE:-$$HOME/NOVA}" "$${NOVA_SYS_DIR:-../nova-sys}" data
 	docker compose up -d --build
 	@echo ""
 	@echo "✅ NOVA is starting at http://localhost:5173 (Ollama must be running on this machine)."
