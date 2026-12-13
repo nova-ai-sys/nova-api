@@ -235,3 +235,14 @@ def test_project_graph_holds_its_notes_and_what_they_link_to(vault):
     graph = vault.graph(project="p")
     assert {n["id"] for n in graph["nodes"]} == {"projects/p/a.md", "memories/coffee.md"}
     assert graph["edges"] == [{"source": "projects/p/a.md", "target": "memories/coffee.md"}]
+
+
+def test_a_projects_notes_hang_from_the_project(vault):
+    vault.write(Note(path="projects/p/project.md", body="# P").stamp(NoteType.PROJECT))
+    vault.write(Note(path="projects/p/documents/brief.md", body="text"))
+    vault.write(Note(path="projects/p/notes/a.md", body="see [[projects/p/project]]"))
+    edges = [(e["source"], e["target"]) for e in vault.graph()["edges"]]
+    assert ("projects/p/project.md", "projects/p/documents/brief.md") in edges
+    # Already linked by hand: no second edge.
+    assert edges.count(("projects/p/notes/a.md", "projects/p/project.md")) == 1
+    assert ("projects/p/project.md", "projects/p/notes/a.md") not in edges

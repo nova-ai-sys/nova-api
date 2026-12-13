@@ -173,6 +173,15 @@ class Vault:
                 if resolved and resolved != note.path:
                     edges.append({"source": note.path, "target": resolved})
                     included.add(resolved)
+        # A project's notes hang from the project itself, so its documents and
+        # conversations form one cluster even when nothing links them by hand.
+        linked = {(e["source"], e["target"]) for e in edges}
+        for note in sources:
+            hub = f"projects/{note.project}/project.md" if note.project else None
+            if hub and hub in by_path and note.path != hub:
+                if (hub, note.path) not in linked and (note.path, hub) not in linked:
+                    edges.append({"source": hub, "target": note.path})
+                    included.add(hub)
         nodes = [
             {
                 "id": path,
