@@ -30,12 +30,12 @@ async def test_status_uses_the_url_set_at_runtime(monkeypatch):
     assert status["base_url"] == "http://other-host:11434"
 
 
-def test_embeddings_follow_a_url_change(monkeypatch, tmp_path):
-    from memory.rag.store import ChromaVectorStore
+def test_embeddings_follow_a_url_change(monkeypatch):
+    from brain.index import BrainIndex
 
+    index = BrainIndex()
     monkeypatch.setattr(llm, "OLLAMA_BASE_URL", "http://first:11434")
-    store = ChromaVectorStore(persist_dir=str(tmp_path / "chroma"))
-    assert store._current_embeddings().base_url == "http://first:11434"
+    assert index._embedder().base_url == "http://first:11434"
 
     monkeypatch.setattr(llm, "OLLAMA_BASE_URL", "http://second:11434")
-    assert store._current_embeddings().base_url == "http://second:11434"
+    assert index._embedder().base_url == "http://second:11434"

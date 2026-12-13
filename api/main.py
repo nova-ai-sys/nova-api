@@ -23,6 +23,8 @@ from api.routes_a2a import a2a_router as a2a_rpc_router
 from api.routes_a2a import router as a2a_router
 from api.routes_a2a import well_known_router as a2a_well_known_router
 from api.routes_actions import router as actions_router
+from api.routes_brain import router as brain_router
+from api.routes_projects import router as projects_router
 from api.routes_connections import router as connections_router
 
 load_dotenv()
@@ -50,6 +52,14 @@ async def lifespan(app: FastAPI):
         await init_memory()
     except Exception as exc:
         logger.error("failed to initialize memory database", error=str(exc))
+
+    # ── Watch the brain for notes edited outside NOVA ─────────────
+    try:
+        from brain import watcher
+
+        watcher.start()
+    except Exception as exc:
+        logger.warning("brain watcher not started", error=str(exc))
 
     # ── Initialize external service connections ───────────────────
     try:
@@ -104,6 +114,13 @@ async def lifespan(app: FastAPI):
         )
     logger.info("NOVA API started", workspace=str(workspace_root()), code_exec=get_mode())
     yield
+
+    try:
+        from brain import watcher
+
+        await watcher.stop()
+    except Exception:
+        pass
 
     # ── Shutdown scheduler ────────────────────────────────────────
     try:
@@ -162,6 +179,8 @@ def create_app() -> FastAPI:
     application.include_router(router)
     application.include_router(connections_router)
     application.include_router(actions_router)
+    application.include_router(brain_router)
+    application.include_router(projects_router)
     application.include_router(a2a_router)
     # No prefix: RFC 8615 pins the Agent Card to /.well-known on the origin,
     # so this one cannot sit under /api/v1 and still be discoverable. The RPC
@@ -185,9 +204,10 @@ def create_app() -> FastAPI:
 
         # Memory status
         try:
-            from memory import get_memory_manager
-            mm = get_memory_manager()
-            subsystems["memory"] = "ok" if mm else "unavailable"
+            from brain.service import get_vault
+
+            get_vault()
+            subsystems["memory"] = "ok"
         except Exception:
             subsystems["memory"] = "unavailable"
 

@@ -47,8 +47,8 @@ SYSTEM_PROMPT = (
     "- **list_directory / read_text_file / read_csv / read_excel**: Use to browse and "
     "read files in the user's NOVA workspace folder. Paths are relative to it; "
     "files elsewhere cannot be read, so ask the user to copy them there.\n"
-    "- **rag_search**: Search the user's uploaded knowledge base documents. Use when "
-    "the user asks about content from their uploaded PDFs, text files, or notes.\n"
+    "- **rag_search**: Search your memory: the user's notes, earlier conversations and project documents. Use when "
+    "the user asks about their documents, notes or something from an earlier chat.\n"
     "- **web_search**: Search the web for current, real-time information. Use when the "
     "user asks about recent events, live data, or topics you are unsure about. Always "
     "cite sources with URLs when presenting web results.\n"
@@ -127,87 +127,6 @@ def _now_block() -> str:
 now_block = _now_block
 
 
-# ── Knowledge base (RAG) auto-retrieval ──────────────────────────────
-# Facts/episodes are auto-injected into the prompt, but the knowledge base
-# (uploaded documents) previously depended on the LLM choosing to call the
-# ``rag_search`` tool — which small local models often skip. We retrieve
-# relevant chunks automatically on each user turn and inject them, so the
-# agent always "sees" the user's documents. ``rag_search`` remains available
-# for explicit, follow-up searches.
-
-_rag_store = None
-_RAG_CONTEXT_CHUNKS = int(os.getenv("RAG_CONTEXT_CHUNKS", "4"))
-# Chroma cosine distance (0 = identical, 2 = opposite). Chunks farther than
-# this are treated as irrelevant and not injected. Calibrated for
-# nomic-embed-text: on-topic questions land ~0.4-0.55, unrelated ones ~0.6+.
-# Raise it toward recall (more injection) or lower it toward precision.
-_RAG_CONTEXT_MAX_DISTANCE = float(os.getenv("RAG_CONTEXT_MAX_DISTANCE", "0.6"))
-
-
-def _get_rag_store():
-    """Lazily construct and cache the Chroma vector store (or None on failure)."""
-    global _rag_store
-    if _rag_store is None:
-        try:
-            from memory.rag.store import ChromaVectorStore
-
-            _rag_store = ChromaVectorStore()
-        except Exception:
-            logger.warning("knowledge base unavailable", exc_info=True)
-            return None
-    return _rag_store
-
-
-async def _build_knowledge_context(query: str) -> str:
-    """Retrieve relevant knowledge-base excerpts and format them for the prompt.
-
-    Returns an empty string when the base is empty, unavailable, or nothing
-    relevant enough is found for ``query``.
-    """
-    query = (query or "").strip()
-    if not query:
-        return ""
-
-    store = _get_rag_store()
-    if store is None:
-        return ""
-
-    try:
-        if store.count() == 0:
-            return ""
-        # Hybrid: meaning (embeddings) plus exact words (BM25), so a question
-        # about an invoice number or a surname finds the chunk that has it.
-        # Injected unasked on every turn, so both sides are held to a bar.
-        relevant = await store.hybrid_search(
-            query,
-            k=_RAG_CONTEXT_CHUNKS,
-            max_distance=_RAG_CONTEXT_MAX_DISTANCE,
-            min_keyword_coverage=0.5,
-        )
-    except Exception:
-        logger.warning("knowledge base retrieval failed", exc_info=True)
-        return ""
-    if not relevant:
-        return ""
-
-    parts: list[str] = []
-    for item in relevant:
-        meta = item.get("metadata") or {}
-        name = meta.get("document_name", "document")
-        where = f", p. {meta['page']}" if meta.get("page") else ""
-        parts.append(f"[{name}{where}]\n{item['content']}")
-
-    logger.info("knowledge context injected", chunks=len(relevant))
-    return (
-        "\n\n--- KNOWLEDGE BASE (excerpts from the user's uploaded documents) ---\n"
-        + "\n\n".join(parts)
-        + "\n--- END KNOWLEDGE BASE ---\n"
-        "Use these excerpts to answer questions about the user and their "
-        "documents, naming the document (and page) each fact comes from. If "
-        "they do not contain the answer, say so plainly.\n"
-    )
-
-
 async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]:
     """Invoke the LLM with the full message history and bound tools.
 
@@ -240,25 +159,27 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
     # Build messages: system prompt + memory context + conversation history
     messages = list(state.get("messages", []))
 
-    # Long-term memory is rebuilt on every new user message -- facts learnt
-    # in other chats since, or deleted from the memory panel, must show up
-    # here -- and reused only within this turn's tool loop.
+    # What the brain contributes. Both parts are rebuilt on every new user
+    # message -- a note edited in Obsidian, or learnt in another chat since,
+    # must show up here -- and reused only within this turn's tool loop.
     memory_block = state.get("memory_context", "")
+    knowledge_block = state.get("knowledge_context", "")
     if not memory_block or (messages and isinstance(messages[-1], HumanMessage)):
         try:
-            from memory import get_memory_manager
+            from brain import recall
 
-            memory_block = await get_memory_manager().build_memory_context()
+            # Always on: the user's instructions and profile.
+            memory_block = recall.always_on_block()
+            # Recalled: notes, earlier conversations and documents relevant
+            # to this message, within a fixed budget.
+            knowledge_block = ""
+            if messages and isinstance(messages[-1], HumanMessage):
+                knowledge_block = await recall.recall_block(
+                    content_to_text(messages[-1].content)
+                )
         except Exception:
-            logger.warning("memory context unavailable", exc_info=True)
-            memory_block = ""
-
-    # Retrieve knowledge-base context for the current user turn. Recompute only
-    # on a fresh user message (last msg is Human); during the tool loop reuse
-    # what was already fetched this turn.
-    knowledge_block = state.get("knowledge_context", "")
-    if messages and isinstance(messages[-1], HumanMessage):
-        knowledge_block = await _build_knowledge_context(messages[-1].content)
+            logger.warning("brain context unavailable", exc_info=True)
+            memory_block = knowledge_block = ""
 
     # Which external services are set up and signed in changes what the agent
     # may do, so it is recomputed every turn rather than cached in state.

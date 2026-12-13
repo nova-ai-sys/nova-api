@@ -11,7 +11,7 @@ from typing import Any, Dict
 
 import httpx
 import structlog
-from fastapi import APIRouter, HTTPException, UploadFile, File, Query
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -26,15 +26,7 @@ from api.schemas import (
     ChatMessage,
     ChatRequest,
     ChatResponse,
-    DocumentDeleteResponse,
-    DocumentListResponse,
-    DocumentResponse,
-    EpisodeListResponse,
-    EpisodeResponse,
-    FactListResponse,
-    FactResponse,
     HistoryResponse,
-    MemoryClearResponse,
     OllamaCatalogModel,
     OllamaCatalogResponse,
     OllamaModel,
@@ -485,6 +477,7 @@ async def chat(request: ChatRequest) -> ChatResponse:
     """Send a message to the NOVA agent and get a response."""
     actions.current_session.set(request.session_id)
     actions.current_origin.set("chat")
+    await _enter_project(request.session_id, request.project_id)
     try:
         session = _get_session(request.session_id)
         _refuse_if_generating(session)
@@ -583,7 +576,17 @@ async def list_sessions() -> SessionListResponse:
     titles and folders).
     """
     summaries = _list_sessions_from_disk()
-    return SessionListResponse(sessions=[SessionSummary(**s) for s in summaries])
+    try:
+        from brain import projects
+
+        by_session = await projects.session_project_ids()
+    except Exception:
+        by_session = {}
+    return SessionListResponse(
+        sessions=[
+            SessionSummary(**s, project_id=by_session.get(s["session_id"])) for s in summaries
+        ]
+    )
 
 
 @router.get("/chat/history/{session_id}", response_model=HistoryResponse)
@@ -646,12 +649,25 @@ async def get_history(session_id: str) -> HistoryResponse:
 
 
 @router.delete("/chat/history/{session_id}")
-async def clear_history(session_id: str) -> dict:
-    """Clear the conversation history for a session."""
+async def clear_history(session_id: str, forget: bool = Query(False)) -> dict:
+    """Delete a chat. With ``forget``, also what the brain learnt from it.
+
+    The interface asks every time: deleting a chat does not have to mean
+    forgetting what was said in it.
+    """
     if session_id in _sessions:
         del _sessions[session_id]
     _delete_session_from_disk(session_id)
-    return {"status": "cleared", "session_id": session_id}
+    forgotten = 0
+    try:
+        from brain import projects, writer
+
+        await projects.set_session_project(session_id, None)
+        if forget:
+            forgotten = await writer.forget_conversation(session_id)
+    except Exception:
+        logger.exception("Could not update the brain for deleted session %s", session_id)
+    return {"status": "cleared", "session_id": session_id, "forgotten_notes": forgotten}
 
 
 # ── Streaming endpoint ──────────────────────────────────────────────
@@ -861,6 +877,8 @@ async def chat_stream(request: ChatRequest):
     """
     session = _get_session(request.session_id)
     _refuse_if_generating(session)
+    # Set before the background task is created: it copies this context.
+    await _enter_project(request.session_id, request.project_id)
 
     input_state = dict(session)
     # Strip streaming metadata from the state passed to LangGraph
@@ -1063,276 +1081,43 @@ async def get_system_metrics() -> SystemMetricsResponse:
 
 # ── Memory extraction helper ───────────────────────────────────────
 
-_MIN_MESSAGES_FOR_EXTRACTION = 4
-
-
 async def _trigger_memory_extraction(session_id: str, state: Dict[str, Any]) -> None:
-    """Extract facts and summarize the conversation for long-term memory.
+    """Hand the conversation to the brain, which writes it up once it goes quiet.
 
-    Called as a fire-and-forget task after a chat response completes.
-    Only runs when the session has >= ``_MIN_MESSAGES_FOR_EXTRACTION``
-    user+assistant messages.
+    Called after every completed turn; the brain waits for a pause, so a long
+    exchange costs one write-up rather than one per message.
     """
     try:
-        from memory import get_memory_manager
+        from brain import projects, writer
 
-        messages = state.get("messages", [])
-        # Count only user/assistant messages
-        meaningful = [
-            m for m in messages
-            if isinstance(m, (HumanMessage, AIMessage)) and getattr(m, "content", "")
+        msg_dicts = [
+            {
+                "role": "user" if isinstance(m, HumanMessage) else "assistant",
+                "content": content_to_text(m.content),
+            }
+            for m in state.get("messages", [])
+            if isinstance(m, (HumanMessage, AIMessage)) and content_to_text(m.content)
         ]
-        if len(meaningful) < _MIN_MESSAGES_FOR_EXTRACTION:
+        if len(msg_dicts) < writer.MIN_MESSAGES:
             return
-
-        mm = get_memory_manager()
-
-        # Build simple dicts for the LLM prompts
-        msg_dicts = []
-        for m in meaningful:
-            role = "user" if isinstance(m, HumanMessage) else "assistant"
-            msg_dicts.append({"role": role, "content": content_to_text(m.content)})
-
-        # Extract and save facts
-        facts = await mm.extract_facts_from_conversation(msg_dicts)
-        if facts:
-            await mm.save_facts(facts, source_session=session_id)
-
-        # Summarize episode
-        episode_data = await mm.summarize_episode(msg_dicts, session_id)
-        if episode_data:
-            await mm.episodic.save_episode(
-                session_id=session_id,
-                summary=episode_data.get("summary", ""),
-                key_topics=episode_data.get("key_topics", []),
-                message_count=len(meaningful),
-            )
+        project = await projects.session_project(session_id)
+        writer.schedule(session_id, msg_dicts, project.slug if project else None)
     except Exception:
         logger.exception("Memory extraction failed for session %s", session_id)
 
 
-# ── Memory API routes ──────────────────────────────────────────────
-
-@router.get("/memory/facts", response_model=FactListResponse)
-async def get_memory_facts() -> FactListResponse:
-    """List all stored memory facts."""
-    try:
-        from memory import get_memory_manager
-
-        mm = get_memory_manager()
-        facts = await mm.get_all_facts()
-        return FactListResponse(
-            facts=[
-                FactResponse(
-                    id=f.id,
-                    key=f.key,
-                    value=f.value,
-                    source_session=f.source_session,
-                    confidence=f.confidence,
-                    updated_at=f.updated_at.isoformat() if f.updated_at else None,
-                )
-                for f in facts
-            ],
-            count=len(facts),
-        )
-    except Exception as e:
-        logger.warning("failed to get memory facts", error=str(e))
-        raise HTTPException(status_code=503, detail="Memory service unavailable")
-
-
-@router.delete("/memory/facts", response_model=MemoryClearResponse)
-async def clear_memory_facts() -> MemoryClearResponse:
-    """Delete all stored memory facts."""
-    try:
-        from memory import get_memory_manager
-
-        mm = get_memory_manager()
-        count = await mm.delete_all_facts()
-        return MemoryClearResponse(deleted_count=count, message=f"Deleted {count} facts")
-    except Exception as e:
-        logger.warning("failed to clear memory facts", error=str(e))
-        raise HTTPException(status_code=503, detail="Memory service unavailable")
-
-
-@router.get("/memory/episodes", response_model=EpisodeListResponse)
-async def get_memory_episodes(limit: int = 50, offset: int = 0) -> EpisodeListResponse:
-    """List episodic memory records with pagination."""
-    try:
-        from memory import get_memory_manager
-
-        mm = get_memory_manager()
-        episodes = await mm.episodic.get_all_episodes(limit=limit, offset=offset)
-        total = await mm.episodic.count_episodes()
-        return EpisodeListResponse(
-            episodes=[
-                EpisodeResponse(
-                    id=e.id,
-                    session_id=e.session_id,
-                    summary=e.summary,
-                    key_topics=e.key_topics,
-                    message_count=e.message_count,
-                    created_at=e.created_at.isoformat() if e.created_at else None,
-                )
-                for e in episodes
-            ],
-            count=total,
-        )
-    except Exception as e:
-        logger.warning("failed to get episodes", error=str(e))
-        raise HTTPException(status_code=503, detail="Memory service unavailable")
-
-
-@router.delete("/memory/episodes", response_model=MemoryClearResponse)
-async def clear_memory_episodes() -> MemoryClearResponse:
-    """Delete all episodic memory records."""
-    try:
-        from memory import get_memory_manager
-
-        mm = get_memory_manager()
-        count = await mm.episodic.delete_all_episodes()
-        return MemoryClearResponse(
-            deleted_count=count, message=f"Deleted {count} episodes"
-        )
-    except Exception as e:
-        logger.warning("failed to clear episodes", error=str(e))
-        raise HTTPException(status_code=503, detail="Memory service unavailable")
-
-
-# ── Document API routes (RAG Knowledge Base) ───────────────────────
-
-_ALLOWED_FILE_TYPES = {"pdf", "txt", "md"}
-_MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
-
-
-@router.post("/documents/upload", response_model=DocumentResponse)
-async def upload_document(file: UploadFile = File(...)) -> DocumentResponse:
-    """Upload a document to the knowledge base for RAG ingestion."""
-    import tempfile
-
-    from memory.rag.store import ChromaVectorStore
-    from memory.rag.ingestion import DocumentIngestionPipeline
-
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="No filename provided")
-
-    ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
-    if ext not in _ALLOWED_FILE_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(_ALLOWED_FILE_TYPES)}",
-        )
-
-    # Read file content to check size
-    content = await file.read()
-    if len(content) > _MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File too large ({len(content)} bytes). Max: {_MAX_FILE_SIZE} bytes (50MB)",
-        )
-
-    # Save to temp file for ingestion
-    with tempfile.NamedTemporaryFile(delete=False, suffix=f".{ext}") as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
+async def _enter_project(session_id: str, project_id: str | None) -> None:
+    """Bind the chat to its project for this request (recall and tools read it)."""
+    from brain import projects
+    from brain.service import current_project
 
     try:
-        store = ChromaVectorStore()
-        pipeline = DocumentIngestionPipeline(store)
-        doc = await pipeline.ingest(
-            file_path=tmp_path,
-            original_name=file.filename,
-            file_type=ext,
-            file_size=len(content),
-        )
-
-        if doc.status == "error":
-            raise HTTPException(
-                status_code=500,
-                detail=f"Ingestion failed: {doc.error_message}",
-            )
-
-        return DocumentResponse(
-            id=doc.id,
-            name=doc.name,
-            file_type=doc.file_type,
-            size_bytes=doc.size_bytes,
-            chunk_count=doc.chunk_count,
-            status=doc.status,
-            error_message=doc.error_message,
-            created_at=doc.created_at.isoformat() if doc.created_at else None,
-            updated_at=doc.updated_at.isoformat() if doc.updated_at else None,
-        )
-    finally:
-        import os
-        os.unlink(tmp_path)
-
-
-@router.get("/documents", response_model=DocumentListResponse)
-async def list_documents(status: str | None = Query(None)) -> DocumentListResponse:
-    """List all documents in the knowledge base."""
-    try:
-        from memory.rag.ingestion import get_documents
-
-        docs = await get_documents(status=status)
-        return DocumentListResponse(
-            documents=[
-                DocumentResponse(
-                    id=d.id,
-                    name=d.name,
-                    file_type=d.file_type,
-                    size_bytes=d.size_bytes,
-                    chunk_count=d.chunk_count,
-                    status=d.status,
-                    error_message=d.error_message,
-                    created_at=d.created_at.isoformat() if d.created_at else None,
-                    updated_at=d.updated_at.isoformat() if d.updated_at else None,
-                )
-                for d in docs
-            ],
-            count=len(docs),
-        )
-    except Exception as e:
-        logger.warning("failed to list documents", error=str(e))
-        raise HTTPException(status_code=503, detail="Knowledge base unavailable")
-
-
-@router.get("/documents/{document_id}", response_model=DocumentResponse)
-async def get_document_endpoint(document_id: str) -> DocumentResponse:
-    """Get a single document by ID."""
-    from memory.rag.ingestion import get_document
-
-    doc = await get_document(document_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found")
-
-    return DocumentResponse(
-        id=doc.id,
-        name=doc.name,
-        file_type=doc.file_type,
-        size_bytes=doc.size_bytes,
-        chunk_count=doc.chunk_count,
-        status=doc.status,
-        error_message=doc.error_message,
-        created_at=doc.created_at.isoformat() if doc.created_at else None,
-        updated_at=doc.updated_at.isoformat() if doc.updated_at else None,
-    )
-
-
-@router.delete("/documents/{document_id}", response_model=DocumentDeleteResponse)
-async def delete_document_endpoint(document_id: str) -> DocumentDeleteResponse:
-    """Delete a document and its chunks from the knowledge base."""
-    from memory.rag.store import ChromaVectorStore
-    from memory.rag.ingestion import delete_document
-
-    store = ChromaVectorStore()
-    deleted = await delete_document(document_id, store)
-
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Document not found")
-
-    return DocumentDeleteResponse(
-        deleted=True, message=f"Document {document_id} deleted successfully"
-    )
+        if project_id:
+            await projects.set_session_project(session_id, project_id)
+        project = await projects.session_project(session_id)
+    except projects.ProjectNotFound:
+        raise HTTPException(status_code=404, detail="Project not found") from None
+    current_project.set(project.slug if project else None)
 
 
 # ── Scheduler API routes ───────────────────────────────────────────
