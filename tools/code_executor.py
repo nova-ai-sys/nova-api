@@ -1,76 +1,99 @@
 """Python code execution tool for the NOVA agent.
 
-Runs user-generated Python code in a sandboxed subprocess with:
-- Python ``-I`` (isolated mode) to disable user site-packages
-- Import blocklist to prevent dangerous operations
-- Temp directory as CWD to prevent access to project files
-- Configurable timeout via ``CODE_EXEC_TIMEOUT`` env var
+Where the code runs is chosen by ``CODE_EXEC_MODE``:
 
-The self-healing loop is handled naturally by the LangGraph agent loop:
-if execution fails, the error is returned as a tool result and the agent
-generates corrected code in the next iteration.
+- ``sandbox`` -- POST it to the sandbox container (``NOVA_SANDBOX_URL``),
+  which has no network, no view of the host and a read-only copy of the
+  workspace. The default under docker compose, and the only mode that
+  isolates anything.
+- ``subprocess`` -- run it on this machine through :mod:`sandbox.runner`:
+  resource limits, an empty environment and a throwaway directory, but the
+  user's own filesystem and network. Fine for a trusted single-user setup;
+  NOVA logs a warning at startup so the choice is never silent.
+- ``disabled`` -- the tool is not offered to the model at all.
+
+The self-healing loop is the agent loop itself: a failed run comes back as the
+tool result, and the model writes a corrected version on its next step.
 """
 
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
-import tempfile
 
+import httpx
 import structlog
 from langchain_core.tools import tool
 
+from sandbox.runner import RunResult, run_code
+from tools.workspace import workspace_root
+
 logger = structlog.stdlib.get_logger(__name__)
 
-# Modules blocked from being imported in executed code
-_BLOCKED_IMPORTS = {
-    "shutil", "socket", "http", "urllib", "requests",
-    "ctypes", "importlib", "subprocess", "multiprocessing",
-    "signal", "os.system", "webbrowser", "ftplib", "smtplib",
-    "telnetlib", "xmlrpc", "pathlib",
-}
+MODES = ("sandbox", "subprocess", "disabled")
 
-_IMPORT_GUARD = """
-import builtins as _builtins
-_original_import = _builtins.__import__
-_BLOCKED = {blocked}
-def _safe_import(name, *args, **kwargs):
-    top = name.split('.')[0]
-    if top in _BLOCKED:
-        raise ImportError(f"Import of '{{name}}' is not allowed in sandboxed execution")
-    return _original_import(name, *args, **kwargs)
-_builtins.__import__ = _safe_import
-del _builtins, _original_import, _safe_import, _BLOCKED
-"""
+
+def get_mode() -> str:
+    mode = os.getenv("CODE_EXEC_MODE", "subprocess").strip().lower()
+    if mode not in MODES:
+        logger.warning("unknown CODE_EXEC_MODE, disabling code execution", mode=mode)
+        return "disabled"
+    return mode
+
+
+def is_enabled() -> bool:
+    return get_mode() != "disabled"
 
 
 def _get_timeout() -> int:
-    """Return execution timeout in seconds from env var."""
     try:
-        return int(os.getenv("CODE_EXEC_TIMEOUT", "30"))
+        return max(1, int(os.getenv("CODE_EXEC_TIMEOUT", "30")))
     except ValueError:
         return 30
 
 
-def _is_enabled() -> bool:
-    """Check if code execution is enabled."""
-    mode = os.getenv("CODE_EXEC_MODE", "subprocess").lower()
-    return mode != "disabled"
+def _run_in_sandbox(code: str, timeout: int) -> RunResult:
+    url = os.getenv("NOVA_SANDBOX_URL", "http://sandbox:8080").rstrip("/")
+    resp = httpx.post(
+        f"{url}/run",
+        json={"code": code, "timeout": timeout},
+        # The sandbox enforces the timeout; this only bounds a dead socket.
+        timeout=timeout + 15,
+    )
+    resp.raise_for_status()
+    return RunResult(**resp.json())
+
+
+def _format(result: RunResult, timeout: int) -> str:
+    if result.timed_out:
+        parts = [f"Error: Code execution timed out after {timeout} seconds."]
+        if result.stdout:
+            parts.append(f"[partial stdout]\n{result.stdout}")
+        return "\n\n".join(parts)
+
+    parts: list[str] = []
+    if result.stdout:
+        parts.append(result.stdout)
+    if result.stderr:
+        parts.append(f"[stderr]\n{result.stderr}")
+    if result.exit_code not in (0, None):
+        parts.append(f"[exit code: {result.exit_code}]")
+    return "\n\n".join(parts) or "(no output)"
 
 
 @tool
 def execute_python(code: str) -> str:
-    """Execute Python code and return the output.
+    """Execute Python code and return what it printed.
 
     Use this tool when:
     - The user asks you to run, execute, or test Python code
-    - You need to perform calculations that require actual code execution
-    - The user wants to see the output of a script
-    - You need to verify that generated code works correctly
+    - You need a calculation that needs real code, not just arithmetic
+    - You need to analyse data in a file from the user's workspace
 
-    The code runs in a sandboxed environment with restricted imports.
-    If execution fails, analyze the error and generate corrected code.
+    The code runs in an isolated environment without network access. numpy,
+    pandas, matplotlib, scipy and openpyxl are available. The user's
+    workspace is readable at the path in the NOVA_WORKSPACE environment
+    variable when it is set. Print whatever you want to see. If execution
+    fails, read the error and send corrected code.
 
     Args:
         code: The Python code to execute.
@@ -78,55 +101,31 @@ def execute_python(code: str) -> str:
     Returns:
         The stdout/stderr output of the execution, or an error message.
     """
-    if not _is_enabled():
+    mode = get_mode()
+    if mode == "disabled":
         return "Code execution is disabled (CODE_EXEC_MODE=disabled)."
-
     if not code.strip():
         return "Error: No code provided to execute."
 
     timeout = _get_timeout()
-
-    # Prepend import guard
-    guarded_code = _IMPORT_GUARD.format(blocked=repr(_BLOCKED_IMPORTS)) + "\n" + code
-
     try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result = subprocess.run(
-                [sys.executable, "-I", "-c", guarded_code],
-                capture_output=True,
-                text=True,
+        if mode == "sandbox":
+            result = _run_in_sandbox(code, timeout)
+        else:
+            result = run_code(
+                code,
                 timeout=timeout,
-                cwd=tmpdir,
-                env={
-                    "PATH": os.environ.get("PATH", ""),
-                    "PYTHONIOENCODING": "utf-8",
-                    # Minimal env -- no project vars leak
-                },
+                guard_imports=True,
+                extra_env={"NOVA_WORKSPACE": str(workspace_root())},
             )
-
-            output_parts: list[str] = []
-
-            if result.stdout.strip():
-                output_parts.append(result.stdout.strip())
-
-            if result.stderr.strip():
-                output_parts.append(f"[stderr]\n{result.stderr.strip()}")
-
-            if result.returncode != 0:
-                output_parts.append(f"[exit code: {result.returncode}]")
-
-            if not output_parts:
-                return "(no output)"
-
-            output = "\n\n".join(output_parts)
-            # Truncate very long output
-            if len(output) > 5000:
-                output = output[:5000] + "\n\n... (output truncated at 5000 chars)"
-
-            return output
-
-    except subprocess.TimeoutExpired:
-        return f"Error: Code execution timed out after {timeout} seconds."
-    except Exception as exc:
+    except httpx.HTTPError as exc:
+        logger.error("sandbox unreachable", error=str(exc))
+        return (
+            "Error: the code sandbox is not reachable, so the code did not run. "
+            "Tell the user to start it (docker compose up sandbox)."
+        )
+    except Exception as exc:  # pragma: no cover - defensive
         logger.error("code execution failed", error=str(exc))
-        return f"Error executing code: {str(exc)}"
+        return f"Error executing code: {exc}"
+
+    return _format(result, timeout)
