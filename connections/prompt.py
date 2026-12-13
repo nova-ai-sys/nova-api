@@ -19,7 +19,7 @@ import structlog
 
 from connections.credentials import get_credentials
 from connections.providers import PROVIDERS
-from connections.store import LOCAL_USER_ID, get_connection
+from connections.store import get_connection
 
 logger = structlog.stdlib.get_logger(__name__)
 

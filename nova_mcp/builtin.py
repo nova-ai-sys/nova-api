@@ -25,6 +25,7 @@ from typing import Awaitable, Callable, List
 import structlog
 from langchain_core.tools import BaseTool, StructuredTool
 
+from agent.actions import gated
 from connections.credentials import get_credentials
 from connections.store import list_connected_providers
 from nova_mcp.servers import github, google, microsoft
@@ -45,6 +46,9 @@ def _to_langchain_tool(fn: Callable[..., Awaitable[str]]) -> BaseTool:
     The argument schema is inferred from the type hints, and the Google-style
     docstring supplies both the tool description and per-argument help.
     """
+    # A tool that acts on the outside world records a pending action instead
+    # of acting; the user confirms it in the UI (agent.actions).
+    fn = gated(fn)
     try:
         return StructuredTool.from_function(
             coroutine=fn, name=fn.__name__, parse_docstring=True

@@ -6,7 +6,6 @@ Tasks call ``run_agent_once()`` to execute prompts through the NOVA agent.
 
 from __future__ import annotations
 
-import os
 import time
 import uuid
 from datetime import datetime
@@ -14,7 +13,7 @@ from typing import Optional
 
 import structlog
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+from apscheduler.jobstores.base import JobLookupError
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
@@ -22,9 +21,6 @@ from scheduler.models import ScheduledTask, TaskExecution
 from scheduler.store import SchedulerStore
 
 logger = structlog.stdlib.get_logger(__name__)
-
-_DB_PATH = os.getenv("SCHEDULER_DB_PATH", os.path.join("data", "nova_scheduler.db"))
-
 
 class SchedulerManager:
     """Manages APScheduler lifecycle and task execution."""
@@ -41,12 +37,12 @@ class SchedulerManager:
         """Initialize the scheduler and reload persisted tasks."""
         await self._store.init_db()
 
-        jobstore_url = f"sqlite:///{_DB_PATH}"
-        self._scheduler = AsyncIOScheduler(
-            jobstores={"default": SQLAlchemyJobStore(url=jobstore_url)},
-        )
-
-        # Remove stale jobs from APScheduler that may reference old code paths
+        # In-memory job store on purpose. The tasks themselves live in
+        # scheduled_tasks and are re-added below on every start, so a
+        # persistent job store added nothing -- and it had to pickle each job,
+        # which fails for a bound method of an object holding the scheduler:
+        # every task creation raised "Schedulers cannot be serialized".
+        self._scheduler = AsyncIOScheduler()
         self._scheduler.start()
 
         # Reload tasks from our metadata table
@@ -104,8 +100,8 @@ class SchedulerManager:
         if self._scheduler:
             try:
                 self._scheduler.remove_job(task_id)
-            except Exception:
-                pass
+            except JobLookupError:
+                pass  # not scheduled (disabled or never started)
 
             if task.enabled:
                 self._schedule_task(task)
@@ -117,8 +113,8 @@ class SchedulerManager:
         if self._scheduler:
             try:
                 self._scheduler.remove_job(task_id)
-            except Exception:
-                pass
+            except JobLookupError:
+                pass  # not scheduled (disabled or never started)
 
         return await self._store.delete_task(task_id)
 
@@ -180,19 +176,19 @@ class SchedulerManager:
 
         start_time = time.monotonic()
         try:
+            from agent import actions
             from agent.graph import run_agent_once
 
+            # Runs with nobody watching: any action it tries waits in the UI's
+            # pending list until the user confirms it.
+            actions.current_session.set(None)
+            actions.current_origin.set("automation")
             result = await run_agent_once(prompt)
             elapsed = round(time.monotonic() - start_time, 2)
 
-            # Extract response text
-            from langchain_core.messages import AIMessage
-            messages = result.get("messages", [])
-            response = ""
-            for msg in reversed(messages):
-                if isinstance(msg, AIMessage) and msg.content:
-                    response = msg.content
-                    break
+            from agent.messages import last_ai_text
+
+            response = last_ai_text(result.get("messages", []))
 
             await self._store.update_execution(
                 execution.id,

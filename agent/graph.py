@@ -84,7 +84,6 @@ def _invalidate_orchestrator() -> None:
 
 def get_tools() -> List[BaseTool]:
     """Return all tools available to the NOVA agent (local + services + MCP)."""
-    import os
 
     from tools.calculator import calculator
     from tools.datetime_tool import convert_timezone, get_current_datetime
@@ -107,8 +106,9 @@ def get_tools() -> List[BaseTool]:
     ]
 
     # Conditionally add code executor
-    if os.getenv("CODE_EXEC_MODE", "subprocess").lower() != "disabled":
-        from tools.code_executor import execute_python
+    from tools.code_executor import execute_python, is_enabled
+
+    if is_enabled():
         local.append(execute_python)
 
     return local + _service_tools + _mcp_tools
@@ -247,21 +247,7 @@ def get_compiled_graph():
     return _compiled_graph
 
 
-# Keep backward-compat attribute (used by routes.py streaming)
-compiled_graph = None  # lazy sentinel
-
-
-class _GraphProxy:
-    """Proxy that always delegates to the latest compiled graph."""
-
-    def __getattr__(self, name):
-        return getattr(get_compiled_graph(), name)
-
-
-compiled_graph = _GraphProxy()
-
-
-# ── Convenience helpers (used by CLI) ────────────────────────────────
+# ── Convenience helpers (scheduler) ──────────────────────────────────
 
 async def run_agent_once(
     user_input: str,

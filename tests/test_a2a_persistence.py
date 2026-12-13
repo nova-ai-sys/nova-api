@@ -19,7 +19,7 @@ from api.routes import (
     _serialize_message,
     _stamp_last_ai_message,
 )
-from nova_a2a.models import Artifact, Task, TaskState
+from nova_a2a.models import Artifact, Task, TaskState, ToolCall
 
 
 def _run_state():
@@ -29,7 +29,7 @@ def _run_state():
     done.artifact = Artifact(artifact_id="a1", name="web.research", text="findings")
     done.elapsed_seconds = 2.5
     done.token_usage = {"total_tokens": 42}
-    done.tools = [{"name": "web_search", "result": "hits"}]
+    done.tools = [ToolCall(name="web_search", result="hits")]
     return {
         "messages": [HumanMessage(content="hi"), AIMessage(content="here you go")],
         "plan": plan,

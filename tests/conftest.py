@@ -15,12 +15,11 @@ import pytest
 def isolate_data_dir(tmp_path, monkeypatch):
     """Keep every test away from the developer's real ``data/`` directory."""
     # Chat session JSON files (api.routes writes them on every turn).
-    try:
-        from api import routes
+    # No try/except: if this attribute ever moves, the suite must fail loudly
+    # rather than quietly write to the real data/sessions again.
+    from api import routes
 
-        monkeypatch.setattr(routes, "_SESSIONS_DIR", tmp_path / "sessions")
-    except Exception:
-        pass
+    monkeypatch.setattr(routes, "_SESSIONS_DIR", tmp_path / "sessions")
 
     # Databases resolved through environment variables at call time.
     monkeypatch.setenv("MEMORY_DB_PATH", str(tmp_path / "memory.db"))
@@ -29,3 +28,6 @@ def isolate_data_dir(tmp_path, monkeypatch):
     # Connections default is handled per-suite (they also need a fresh
     # encryption key); this is the safety net for everything else.
     monkeypatch.setenv("CONNECTIONS_DB_PATH", str(tmp_path / "connections.db"))
+    monkeypatch.setenv("ACTIONS_PATH", str(tmp_path / "pending_actions.json"))
+    # File tools read only from the workspace; never the developer's ~/NOVA.
+    monkeypatch.setenv("NOVA_WORKSPACE_DIR", str(tmp_path / "workspace"))

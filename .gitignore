@@ -31,3 +31,6 @@ CLAUDE.md
 .specify/
 specs/
 .claude/
+
+# Eval reports are per machine and per model
+evals/results/

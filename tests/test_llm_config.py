@@ -5,7 +5,6 @@ timeout, and num_ctx parameters read from environment variables.
 """
 
 import os
-from unittest.mock import patch
 
 import httpx
 

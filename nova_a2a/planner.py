@@ -13,6 +13,8 @@ is both cheaper and the behaviour NOVA already had.
 
 from __future__ import annotations
 
+import os
+import re
 from typing import Callable, Dict, Iterable, List, Sequence
 
 import structlog
@@ -162,6 +164,40 @@ def _sanitise(specs: Iterable[TaskSpec], is_valid_skill: Callable[[str], bool]) 
         Task(id=s.id, skill=s.skill, goal=s.goal.strip(), depends_on=list(s.depends_on))
         for s in ordered
     ]
+
+
+#: Words and marks that suggest a message asks for more than one thing, in
+#: English and Spanish. Their absence in a short message is what lets
+#: :func:`worth_planning` skip the planner's LLM call.
+_MULTI_INTENT = re.compile(
+    r"\b(and|also|then|plus|as well|too|after that|y|e|también|además|luego|"
+    r"después|primero|segundo)\b|[,;\n]|\d[.)]\s|\?.*\?",
+    re.IGNORECASE,
+)
+
+#: Above this many words the planner always runs: long requests are where
+#: several jobs hide without a tell-tale conjunction.
+_SHORT_REQUEST_WORDS = 12
+
+
+def worth_planning(request: str) -> bool:
+    """Whether a request could need more than one agent.
+
+    Most turns are a single question or a chat reply, and for those the
+    planner's answer is always "no plan" -- after a full LLM call that, on a
+    small local model, costs seconds before the real answer even starts. A
+    short message with no sign of a second job skips it. Anything longer or
+    ambiguous still goes to the planner, so the gate can only save time, not
+    lose a plan the planner would have made from a long request.
+
+    ``NOVA_PLANNER_GATE=off`` sends every request to the planner.
+    """
+    if os.getenv("NOVA_PLANNER_GATE", "on").strip().lower() in {"off", "0", "false", "no"}:
+        return True
+    text = request.strip()
+    if len(text.split()) > _SHORT_REQUEST_WORDS:
+        return True
+    return bool(_MULTI_INTENT.search(text))
 
 
 async def build_plan(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict
@@ -15,7 +16,8 @@ from fastapi.responses import StreamingResponse
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from agent.graph import compiled_graph, run_agent_once
+from agent import actions
+from agent.messages import content_to_text, last_ai_text
 from agent.orchestrator import get_orchestrator_graph
 from agent.llm import get_settings, list_ollama_models, reinitialize_llm
 from api.github_roadmap import RoadmapError, fetch_roadmap, get_roadmap_config
@@ -106,25 +108,8 @@ def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None
             return
 
 
-def _content_to_text(content) -> str:
-    """Flatten a LangChain message ``content`` into plain display text.
-
-    Models that emit structured content (reasoning models, MCP tool calls) set
-    ``content`` to a list of blocks — ``thinking``, ``tool_use``, ``text`` — and
-    stringifying that list leaks a Python repr into the chat. Only the ``text``
-    blocks are meant for the user; the rest is surfaced through ``tool_calls``.
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and block.get("type", "text") == "text":
-                parts.append(block.get("text", ""))
-        return "".join(parts).strip()
-    return "" if content is None else str(content)
+# Kept under its old name: tests and evals import it from here.
+_content_to_text = content_to_text
 
 
 def _serialize_message(msg) -> dict | None:
@@ -232,11 +217,27 @@ def _serialise_task_like(value: Any) -> Any:
     return value
 
 
+#: What a session id may look like: UUIDs from the UI, "a2a:<id>" from peers.
+#: No dots or slashes, so an id can never name a file outside _SESSIONS_DIR.
+SESSION_ID_PATTERN = r"^[A-Za-z0-9_:-]{1,160}$"
+_SESSION_ID_RE = re.compile(SESSION_ID_PATTERN)
+
+
+def _session_path(session_id: str) -> Path:
+    """The session's file, or ValueError for an id that could escape the folder."""
+    if not _SESSION_ID_RE.fullmatch(session_id or ""):
+        raise ValueError(f"invalid session id: {session_id!r}")
+    path = (_SESSIONS_DIR / f"{session_id}.json").resolve()
+    if path.parent != _SESSIONS_DIR.resolve():
+        raise ValueError(f"invalid session id: {session_id!r}")
+    return path
+
+
 def _persist_session(session_id: str, session: Dict[str, Any]) -> None:
     """Save a session to a JSON file on disk."""
     try:
         _SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        path = _SESSIONS_DIR / f"{session_id}.json"
+        path = _session_path(session_id)
 
         # Preserve the original created_at across updates.
         created_at = time.time()
@@ -251,7 +252,9 @@ def _persist_session(session_id: str, session: Dict[str, Any]) -> None:
         ignore_keys = {"active_task", "response_buffer", "is_generating"}
         payload = {
             "messages": [m for m in msgs if m is not None],
-            "memory_context": session.get("memory_context", ""),
+            # Not saved: memory is rebuilt from the memory store every turn,
+            # and a copy here kept deleted facts alive in old chats.
+            "memory_context": "",
             "tool_results": session.get("tool_results", []),
             "iteration_count": session.get("iteration_count", 0),
             "total_tokens": session.get("total_tokens", 0),
@@ -313,7 +316,7 @@ def _list_sessions_from_disk() -> list[dict]:
 
 def _load_session_from_disk(session_id: str) -> Dict[str, Any] | None:
     """Load a session from its JSON file, or return None."""
-    path = _SESSIONS_DIR / f"{session_id}.json"
+    path = _session_path(session_id)
     if not path.exists():
         return None
     try:
@@ -321,7 +324,7 @@ def _load_session_from_disk(session_id: str) -> Dict[str, Any] | None:
         messages = [_deserialize_message(m) for m in data.get("messages", [])]
         result = {
             "messages": [m for m in messages if m is not None],
-            "memory_context": data.get("memory_context", ""),
+            "memory_context": "",
             "tool_results": data.get("tool_results", []),
             "iteration_count": data.get("iteration_count", 0),
             "total_tokens": data.get("total_tokens", 0),
@@ -340,7 +343,7 @@ def _load_session_from_disk(session_id: str) -> Dict[str, Any] | None:
 
 def _delete_session_from_disk(session_id: str) -> None:
     """Remove the persisted JSON file for a session."""
-    path = _SESSIONS_DIR / f"{session_id}.json"
+    path = _session_path(session_id)
     try:
         path.unlink(missing_ok=True)
     except Exception:
@@ -354,6 +357,18 @@ def _delete_session_from_disk(session_id: str) -> None:
 _sessions: Dict[str, Dict[str, Any]] = {}
 
 # Sentinel object placed into the response_buffer to signal stream end.
+#: Fire-and-forget tasks (memory extraction). asyncio holds only weak
+#: references to tasks, so one nobody references can be collected mid-run.
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
 _STREAM_END = object()
 
 
@@ -394,12 +409,29 @@ def _sanitize_history(messages: list) -> list:
     return cleaned
 
 
+def _refuse_if_generating(session: Dict[str, Any]) -> None:
+    """409 while a turn is still running on this session.
+
+    Two turns started from the same history (a double submit, a second tab)
+    each finish with their own copy, and the last to finish overwrote the
+    other's turn.
+    """
+    task = session.get("active_task")
+    if session.get("is_generating") and task is not None and not task.done():
+        raise HTTPException(
+            status_code=409,
+            detail="NOVA is still answering in this chat. Wait for it, or stop it first.",
+        )
+
+
 def _get_session(session_id: str) -> Dict[str, Any]:
     """Return the agent state for a session, creating it if needed.
 
     Tries in-memory cache first, then falls back to disk, and finally
     creates a brand-new empty session.
     """
+    if not _SESSION_ID_RE.fullmatch(session_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid session id")
     if session_id not in _sessions:
         loaded = _load_session_from_disk(session_id)
         if loaded is not None:
@@ -451,9 +483,12 @@ def _extract_response(state: Dict[str, Any]) -> ChatResponse:
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest) -> ChatResponse:
     """Send a message to the NOVA agent and get a response."""
+    actions.current_session.set(request.session_id)
+    actions.current_origin.set("chat")
     try:
-        state = dict(_get_session(request.session_id))
-        state["messages"] = _sanitize_history(state.get("messages", []))
+        session = _get_session(request.session_id)
+        _refuse_if_generating(session)
+        state = dict(session)
         started = time.monotonic()
         updated_state = await get_orchestrator_graph().ainvoke(
             {
@@ -466,11 +501,13 @@ async def chat(request: ChatRequest) -> ChatResponse:
         _persist_session(request.session_id, updated_state)
 
         # Fire-and-forget memory extraction
-        asyncio.create_task(
+        _spawn(
             _trigger_memory_extraction(request.session_id, updated_state)
         )
 
         return _extract_response(updated_state)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Chat endpoint error")
         raise HTTPException(status_code=500, detail=str(e))
@@ -514,6 +551,8 @@ async def run_turn_for_a2a(session_id: str, message: str) -> str:
     endpoint, because what A2A needs back is the answer, not NOVA's own
     UI-shaped response envelope.
     """
+    actions.current_session.set(session_id)
+    actions.current_origin.set("a2a")
     state = dict(_get_session(session_id))
     started = time.monotonic()
     updated_state = await get_orchestrator_graph().ainvoke(
@@ -665,6 +704,10 @@ async def _run_langgraph_task(
     Always persists final_state to ``_sessions`` on completion,
     regardless of whether the SSE client is still connected.
     """
+    # This task runs in its own copy of the context, so the session set here
+    # is what any service tool called during the turn records against.
+    actions.current_session.set(session_id)
+    actions.current_origin.set("chat")
     tools_used: list[dict] = []
     final_state: Dict[str, Any] | None = None
     cancelled = False
@@ -712,7 +755,7 @@ async def _run_langgraph_task(
                             "name": tc.get("name", "unknown"),
                         })
                 elif isinstance(msg, ToolMessage):
-                    result = str(msg.content)[:200]
+                    result = content_to_text(msg.content)[:200]
                     name = msg.name or "unknown"
                     tools_used.append({"name": name, "result": result})
                     await buffer.put({
@@ -770,7 +813,7 @@ async def _run_langgraph_task(
             # Fire-and-forget memory extraction. Skipped on cancellation:
             # a half-finished turn is not worth summarising.
             if not cancelled:
-                asyncio.create_task(
+                _spawn(
                     _trigger_memory_extraction(session_id, final_state)
                 )
         else:
@@ -790,10 +833,7 @@ async def _run_langgraph_task(
         if cancelled:
             response_text = token_handler.partial_text
         elif final_state:
-            for msg in reversed(final_state.get("messages", [])):
-                if isinstance(msg, AIMessage) and msg.content:
-                    response_text = msg.content
-                    break
+            response_text = last_ai_text(final_state.get("messages", []))
 
         await buffer.put(
             {
@@ -820,6 +860,7 @@ async def chat_stream(request: ChatRequest):
     and persists the final state (T005).
     """
     session = _get_session(request.session_id)
+    _refuse_if_generating(session)
 
     input_state = dict(session)
     # Strip streaming metadata from the state passed to LangGraph
@@ -906,7 +947,7 @@ async def generate_title(request: TitleRequest) -> TitleResponse:
                 )
             )
         ])
-        title = str(response.content).strip().strip('"\'')[:60]
+        title = content_to_text(response.content).strip().strip('"\'')[:60]
         return TitleResponse(title=title or fallback)
     except Exception:
         logger.exception("Title generation failed")
@@ -1050,7 +1091,7 @@ async def _trigger_memory_extraction(session_id: str, state: Dict[str, Any]) -> 
         msg_dicts = []
         for m in meaningful:
             role = "user" if isinstance(m, HumanMessage) else "assistant"
-            msg_dicts.append({"role": role, "content": m.content})
+            msg_dicts.append({"role": role, "content": content_to_text(m.content)})
 
         # Extract and save facts
         facts = await mm.extract_facts_from_conversation(msg_dicts)

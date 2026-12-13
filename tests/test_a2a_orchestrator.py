@@ -645,7 +645,7 @@ async def test_planner_node_orchestrates_a_multi_task_plan(monkeypatch):
     monkeypatch.setattr(orchestrator, "available_agents", agents)
 
     result = await orchestrator.planner_node(
-        {"messages": [HumanMessage(content="do two things")]}
+        {"messages": [HumanMessage(content="do this and then that")]}
     )
 
     assert len(result["plan"]) == 2
@@ -719,13 +719,13 @@ async def test_planner_node_never_receives_the_token_handler(monkeypatch):
     from langchain_core.messages import HumanMessage
 
     await orchestrator.planner_node(
-        {"messages": [HumanMessage(content="hola")]},
+        {"messages": [HumanMessage(content="hola, y busca vuelos")]},
         config={"configurable": {"token_handler": object()}},
     )
 
     # build_plan takes no config at all — there is no way for it to inherit
     # the token handler, which is exactly the point.
-    assert seen_args == [("hola", list(INTERNAL_AGENTS))]
+    assert seen_args == [("hola, y busca vuelos", list(INTERNAL_AGENTS))]
 
 
 def _async(value):
@@ -820,7 +820,7 @@ async def test_compiled_graph_delivers_the_event_sink_and_token_handler(monkeypa
     orchestrator.reset_orchestrator_graph()
 
     await orchestrator.get_orchestrator_graph().ainvoke(
-        {"messages": [HumanMessage(content="do two things")], "plan": [], "results": []},
+        {"messages": [HumanMessage(content="do this and then that")], "plan": [], "results": []},
         config={"configurable": {"event_sink": sink, "token_handler": _Handler()}},
     )
     orchestrator.reset_orchestrator_graph()

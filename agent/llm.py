@@ -250,6 +250,17 @@ def _mask(key: str) -> str:
     return f"{key[:6]}...{key[-4:]}"
 
 
+def get_ollama_base_url() -> str:
+    """Where Ollama is *now*, after any change made in Settings.
+
+    Read through this, never ``from agent.llm import OLLAMA_BASE_URL``: an
+    imported name keeps the value it had at import time, which is how the
+    status, pull, health check and embeddings kept talking to the old URL
+    after the user changed it.
+    """
+    return OLLAMA_BASE_URL
+
+
 def get_settings() -> dict:
     """Return current LLM / provider settings."""
     return {

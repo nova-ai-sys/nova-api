@@ -11,7 +11,11 @@ class ChatRequest(BaseModel):
     """Incoming chat message from the client."""
 
     message: str = Field(..., min_length=1, description="User message text")
-    session_id: str = Field(default="default", description="Session identifier")
+    session_id: str = Field(
+        default="default",
+        pattern=r"^[A-Za-z0-9_:-]{1,160}$",
+        description="Session identifier: letters, digits, '_', '-' and ':' only",
+    )
 
 
 class ToolInfo(BaseModel):

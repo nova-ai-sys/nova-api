@@ -1,6 +1,5 @@
 """NOVA agent state definition for LangGraph."""
 
-import operator
 from typing import Annotated, Any, Dict, List, Optional, Sequence
 
 from langchain_core.messages import BaseMessage

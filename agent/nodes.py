@@ -7,6 +7,7 @@ helper router that decides whether to call tools or finish.
 import os
 from typing import Any, Dict, Literal
 
+from agent.messages import content_to_text
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 import structlog
@@ -44,7 +45,8 @@ SYSTEM_PROMPT = (
     "- **get_current_datetime / convert_timezone**: Use when the user asks about dates, "
     "times, or timezone conversions.\n"
     "- **list_directory / read_text_file / read_csv / read_excel**: Use to browse and "
-    "read files on the user's local file system.\n"
+    "read files in the user's NOVA workspace folder. Paths are relative to it; "
+    "files elsewhere cannot be read, so ask the user to copy them there.\n"
     "- **rag_search**: Search the user's uploaded knowledge base documents. Use when "
     "the user asks about content from their uploaded PDFs, text files, or notes.\n"
     "- **web_search**: Search the web for current, real-time information. Use when the "
@@ -86,7 +88,6 @@ SYSTEM_PROMPT = (
     "and never as a raw id. The interface renders it as a clickable link.\n"
     "- If a tool returns an error, explain the issue clearly and try an alternative "
     "approach when possible.\n"
-    "- Current working directory: {cwd}\n"
     "- Always respond in the same language the user is using."
 )
 
@@ -174,15 +175,18 @@ async def _build_knowledge_context(query: str) -> str:
     try:
         if store.count() == 0:
             return ""
-        results = await store.similarity_search(query, k=_RAG_CONTEXT_CHUNKS)
+        # Hybrid: meaning (embeddings) plus exact words (BM25), so a question
+        # about an invoice number or a surname finds the chunk that has it.
+        # Injected unasked on every turn, so both sides are held to a bar.
+        relevant = await store.hybrid_search(
+            query,
+            k=_RAG_CONTEXT_CHUNKS,
+            max_distance=_RAG_CONTEXT_MAX_DISTANCE,
+            min_keyword_coverage=0.5,
+        )
     except Exception:
         logger.warning("knowledge base retrieval failed", exc_info=True)
         return ""
-
-    relevant = [
-        r for r in results
-        if r.get("distance", 2.0) <= _RAG_CONTEXT_MAX_DISTANCE
-    ]
     if not relevant:
         return ""
 
@@ -190,7 +194,8 @@ async def _build_knowledge_context(query: str) -> str:
     for item in relevant:
         meta = item.get("metadata") or {}
         name = meta.get("document_name", "document")
-        parts.append(f"[{name}]\n{item['content']}")
+        where = f", p. {meta['page']}" if meta.get("page") else ""
+        parts.append(f"[{name}{where}]\n{item['content']}")
 
     logger.info("knowledge context injected", chunks=len(relevant))
     return (
@@ -198,7 +203,8 @@ async def _build_knowledge_context(query: str) -> str:
         + "\n\n".join(parts)
         + "\n--- END KNOWLEDGE BASE ---\n"
         "Use these excerpts to answer questions about the user and their "
-        "documents. If they do not contain the answer, say so plainly.\n"
+        "documents, naming the document (and page) each fact comes from. If "
+        "they do not contain the answer, say so plainly.\n"
     )
 
 
@@ -233,15 +239,18 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
 
     # Build messages: system prompt + memory context + conversation history
     messages = list(state.get("messages", []))
-    cwd = os.getcwd()
 
-    # Inject memory context if available
+    # Long-term memory is rebuilt on every new user message -- facts learnt
+    # in other chats since, or deleted from the memory panel, must show up
+    # here -- and reused only within this turn's tool loop.
     memory_block = state.get("memory_context", "")
-    if not memory_block:
+    if not memory_block or (messages and isinstance(messages[-1], HumanMessage)):
         try:
             from memory import get_memory_manager
+
             memory_block = await get_memory_manager().build_memory_context()
         except Exception:
+            logger.warning("memory context unavailable", exc_info=True)
             memory_block = ""
 
     # Retrieve knowledge-base context for the current user turn. Recompute only
@@ -264,7 +273,7 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
     # Ordered from most to least stable so Ollama's KV prefix cache survives
     # as far as possible into the prompt: static instructions, then blocks
     # that change occasionally, and the per-minute timestamp last.
-    system_content = SYSTEM_PROMPT.format(cwd=cwd)
+    system_content = SYSTEM_PROMPT
     if services_block:
         system_content += services_block
     if memory_block:
@@ -279,22 +288,17 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
         [sys_msg] + messages, config=config
     )
 
-    # Extract token usage
-    token_usage = None
-    if hasattr(response, "response_metadata"):
-        metadata = response.response_metadata or {}
-        if "usage" in metadata:
-            usage = metadata["usage"]
-            token_usage = {
-                "prompt_tokens": usage.get("prompt_tokens", 0),
-                "completion_tokens": usage.get("completion_tokens", 0),
-                "total_tokens": usage.get("total_tokens", 0),
-            }
+    # Token usage, read whichever shape the provider reports it in (Ollama,
+    # OpenAI and Anthropic each use a different one); estimated only when the
+    # provider reported nothing.
+    from nova_a2a._tokens import usage_from_message
+
+    token_usage = usage_from_message(response)
 
     # Estimate if API didn't return usage
     if token_usage is None:
         prompt_est = count_tokens_for_message(str(messages))
-        completion_est = count_tokens_for_message(response.content or "")
+        completion_est = count_tokens_for_message(content_to_text(response.content))
         token_usage = {
             "prompt_tokens": prompt_est,
             "completion_tokens": completion_est,

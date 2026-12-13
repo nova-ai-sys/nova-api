@@ -27,6 +27,7 @@ and would let a caller watch NOVA's own agents work, the way its UI does.
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any, Dict
 
@@ -112,6 +113,11 @@ async def a2a_rpc(request: Request) -> JSONResponse:
         return _rpc_error(request_id, _INVALID_REQUEST, "message has no text part")
 
     context_id = str(message.get("contextId") or uuid.uuid4().hex)
+    # The peer chooses contextId and it becomes a file name: anything outside
+    # the safe alphabet is replaced by a stable hash of itself, so the same
+    # context still maps to the same session.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", context_id):
+        context_id = uuid.uuid5(uuid.NAMESPACE_URL, context_id).hex
     session_id = f"a2a:{context_id}"
 
     # Imported here rather than at module scope: the chat routes pull in the
