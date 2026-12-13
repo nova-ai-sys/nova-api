@@ -389,6 +389,24 @@ def _spawn(coro) -> asyncio.Task:
 _STREAM_END = object()
 
 
+def _rewind(messages: list, edit_from: int | None) -> list:
+    """The history up to, not including, the user's message number *edit_from*.
+
+    Editing a message replaces it: the old wording and the answers that
+    followed must not stay in the conversation. ``None``, or a position the
+    chat does not have, leaves the history whole.
+    """
+    if edit_from is None:
+        return messages
+    seen = 0
+    for index, msg in enumerate(messages):
+        if isinstance(msg, HumanMessage):
+            if seen == edit_from:
+                return messages[:index]
+            seen += 1
+    return messages
+
+
 def _sanitize_history(messages: list) -> list:
     """Drop tool calls that never got a result.
 
@@ -914,7 +932,8 @@ async def chat_stream(request: ChatRequest):
     input_state.pop("response_buffer", None)
     input_state.pop("is_generating", None)
 
-    input_state["messages"] = _sanitize_history(session.get("messages", [])) + [
+    history = _rewind(session.get("messages", []), request.edit_from)
+    input_state["messages"] = _sanitize_history(history) + [
         HumanMessage(content=request.message)
     ]
     input_state["plan"] = session.get("plan", [])

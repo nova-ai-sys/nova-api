@@ -21,6 +21,14 @@ class ChatRequest(BaseModel):
         max_length=64,
         description="Project this chat belongs to; omitted keeps the chat where it is",
     )
+    edit_from: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Position, among the user's messages, of the one this message replaces: "
+            "it and everything after it are dropped first. Omitted adds to the chat."
+        ),
+    )
 
 
 class ToolInfo(BaseModel):
