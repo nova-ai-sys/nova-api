@@ -214,6 +214,8 @@ class SettingsResponse(BaseModel):
     anthropic_key_set: bool = False
     openai_key_masked: str = ""
     anthropic_key_masked: str = ""
+    gemini_key_set: bool = False
+    gemini_key_masked: str = ""
 
 
 class SettingsUpdate(BaseModel):
@@ -225,6 +227,7 @@ class SettingsUpdate(BaseModel):
     ollama_base_url: Optional[str] = None
     openai_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
+    gemini_api_key: Optional[str] = None
 
 
 class OllamaStatusResponse(BaseModel):
@@ -269,7 +272,7 @@ class OllamaPullRequest(BaseModel):
 class ProviderTestRequest(BaseModel):
     """Validate an API key and list available models."""
 
-    provider: str = Field(..., description="openai | anthropic")
+    provider: str = Field(..., description="openai | anthropic | gemini")
     api_key: Optional[str] = Field(
         None, description="If omitted, the already-stored key for this provider is used."
     )

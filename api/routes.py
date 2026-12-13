@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -60,7 +61,12 @@ router = APIRouter(prefix="/api/v1")
 
 # ── Session persistence helpers ─────────────────────────────────────
 
-_SESSIONS_DIR = Path(__file__).resolve().parent.parent / "data" / "sessions"
+# ``NOVA_SESSIONS_DIR`` moves the stored chats, so a second instance (a test
+# run, a demo) never writes into the chats of the one in daily use.
+_SESSIONS_DIR = Path(
+    os.getenv("NOVA_SESSIONS_DIR")
+    or Path(__file__).resolve().parent.parent / "data" / "sessions"
+)
 
 
 #: Key under which NOVA stores per-message stats in ``additional_kwargs``.
@@ -998,6 +1004,7 @@ async def update_settings(body: SettingsUpdate) -> SettingsResponse:
         ollama_base_url=body.ollama_base_url,
         openai_api_key=body.openai_api_key,
         anthropic_api_key=body.anthropic_api_key,
+        gemini_api_key=body.gemini_api_key,
     )
     if not ok:
         raise HTTPException(
@@ -1060,7 +1067,7 @@ async def post_ollama_pull(body: OllamaPullRequest) -> StreamingResponse:
 
 @router.post("/providers/test", response_model=ProviderTestResponse)
 async def post_provider_test(body: ProviderTestRequest) -> ProviderTestResponse:
-    """Validate an OpenAI/Anthropic API key and list available chat models."""
+    """Validate an OpenAI/Anthropic/Gemini API key and list available chat models."""
     from agent.ollama_service import list_provider_models
 
     result = await list_provider_models(body.provider, body.api_key)

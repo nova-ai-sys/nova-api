@@ -3,10 +3,11 @@
 Exposes a module-level ``llm`` singleton and helpers for runtime
 reconfiguration via the Settings panel.
 
-Supports three providers, selected via ``NOVA_PROVIDER``:
+Supports four providers, selected via ``NOVA_PROVIDER``:
 - ``ollama``    — local models via ``langchain-ollama`` (default, no API key)
 - ``openai``    — cloud models via ``langchain-openai`` (needs ``OPENAI_API_KEY``)
 - ``anthropic`` — cloud models via ``langchain-anthropic`` (needs ``ANTHROPIC_API_KEY``)
+- ``gemini``    — Google models via ``langchain-google-genai`` (needs ``GEMINI_API_KEY``)
 """
 
 import json
@@ -151,7 +152,11 @@ _MODEL_TO_TIER: dict[str, str] = {
 # (NOT ``.env``): writing ``.env`` would make Vite's dev server reload the whole
 # page on every settings change, since its ``envDir`` is the project root.
 
-_SETTINGS_PATH = Path(__file__).resolve().parent.parent / "data" / "settings.json"
+# ``NOVA_SETTINGS_PATH`` moves the file, so a second instance keeps its own.
+_SETTINGS_PATH = Path(
+    os.getenv("NOVA_SETTINGS_PATH")
+    or Path(__file__).resolve().parent.parent / "data" / "settings.json"
+)
 
 PROVIDER: str = os.getenv("NOVA_PROVIDER", "ollama").lower()
 OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
@@ -179,6 +184,8 @@ REASONING: bool | None = (
 )
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
 ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
+# A key from Google AI Studio. ``GOOGLE_API_KEY`` is the name Google's own tools use.
+GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "") or os.getenv("GOOGLE_API_KEY", "")
 
 # Cloud endpoints are pinned explicitly. Left unset, the provider SDKs fall back
 # to ANTHROPIC_BASE_URL / OPENAI_BASE_URL from the environment, which lets a
@@ -188,12 +195,15 @@ ANTHROPIC_BASE_URL: str = os.getenv(
     "NOVA_ANTHROPIC_BASE_URL", "https://api.anthropic.com"
 )
 OPENAI_BASE_URL: str = os.getenv("NOVA_OPENAI_BASE_URL", "https://api.openai.com/v1")
+GEMINI_BASE_URL: str = os.getenv(
+    "NOVA_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com"
+)
 
 
 def _load_persisted_settings() -> None:
     """Override config globals from ``data/settings.json`` if present."""
     global PROVIDER, MODEL_NAME, TEMPERATURE, OLLAMA_BASE_URL
-    global OPENAI_API_KEY, ANTHROPIC_API_KEY
+    global OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
     try:
         data = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
@@ -204,6 +214,7 @@ def _load_persisted_settings() -> None:
     OLLAMA_BASE_URL = data.get("ollama_base_url", OLLAMA_BASE_URL)
     OPENAI_API_KEY = data.get("openai_api_key", OPENAI_API_KEY)
     ANTHROPIC_API_KEY = data.get("anthropic_api_key", ANTHROPIC_API_KEY)
+    GEMINI_API_KEY = data.get("gemini_api_key", GEMINI_API_KEY)
 
 
 def _persist_settings(updates: dict) -> None:
@@ -274,6 +285,20 @@ def _build_llm() -> Any | None:
                 base_url=ANTHROPIC_BASE_URL,
                 timeout=LLM_TIMEOUT,
                 max_tokens=4096,
+            )
+
+        if PROVIDER == "gemini":
+            if not GEMINI_API_KEY:
+                logger.warning("Gemini selected but GEMINI_API_KEY is not set")
+                return None
+            from langchain_google_genai import ChatGoogleGenerativeAI
+
+            return ChatGoogleGenerativeAI(
+                model=MODEL_NAME,
+                temperature=TEMPERATURE,
+                google_api_key=GEMINI_API_KEY,
+                base_url=GEMINI_BASE_URL,
+                timeout=LLM_TIMEOUT,
             )
 
         # Default: Ollama (local)
@@ -353,6 +378,8 @@ def get_settings() -> dict:
         "anthropic_key_set": bool(ANTHROPIC_API_KEY),
         "openai_key_masked": _mask(OPENAI_API_KEY),
         "anthropic_key_masked": _mask(ANTHROPIC_API_KEY),
+        "gemini_key_set": bool(GEMINI_API_KEY),
+        "gemini_key_masked": _mask(GEMINI_API_KEY),
     }
 
 
@@ -363,6 +390,7 @@ def reinitialize_llm(
     ollama_base_url: Optional[str] = None,
     openai_api_key: Optional[str] = None,
     anthropic_api_key: Optional[str] = None,
+    gemini_api_key: Optional[str] = None,
 ) -> bool:
     """Reinitialize the LLM with new parameters and persist to ``.env``.
 
@@ -371,10 +399,10 @@ def reinitialize_llm(
     succeeds. On failure the previous configuration is restored untouched.
     """
     global llm, PROVIDER, MODEL_NAME, TEMPERATURE, OLLAMA_BASE_URL
-    global OPENAI_API_KEY, ANTHROPIC_API_KEY
+    global OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
 
     snapshot = (PROVIDER, MODEL_NAME, TEMPERATURE, OLLAMA_BASE_URL,
-                OPENAI_API_KEY, ANTHROPIC_API_KEY)
+                OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY)
 
     # Apply candidates to the module globals so ``_build_llm`` sees them.
     if provider is not None:
@@ -389,12 +417,14 @@ def reinitialize_llm(
         OPENAI_API_KEY = openai_api_key
     if anthropic_api_key is not None:
         ANTHROPIC_API_KEY = anthropic_api_key
+    if gemini_api_key is not None:
+        GEMINI_API_KEY = gemini_api_key
 
     candidate = _build_llm()
     if candidate is None:
         # Roll back — nothing is persisted.
         (PROVIDER, MODEL_NAME, TEMPERATURE, OLLAMA_BASE_URL,
-         OPENAI_API_KEY, ANTHROPIC_API_KEY) = snapshot
+         OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY) = snapshot
         logger.error("LLM reinitialisation failed; configuration unchanged")
         return False
 
@@ -413,6 +443,8 @@ def reinitialize_llm(
         updates["openai_api_key"] = OPENAI_API_KEY
     if anthropic_api_key is not None:
         updates["anthropic_api_key"] = ANTHROPIC_API_KEY
+    if gemini_api_key is not None:
+        updates["gemini_api_key"] = GEMINI_API_KEY
     if updates:
         _persist_settings(updates)
 

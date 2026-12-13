@@ -164,6 +164,7 @@ async def list_provider_models(provider: str, api_key: str | None) -> dict[str, 
         api_key = (
             llm_config.ANTHROPIC_API_KEY if provider == "anthropic"
             else llm_config.OPENAI_API_KEY if provider == "openai"
+            else llm_config.GEMINI_API_KEY if provider == "gemini"
             else ""
         )
     if not api_key:
@@ -174,13 +175,19 @@ async def list_provider_models(provider: str, api_key: str | None) -> dict[str, 
             return await _list_openai_models(api_key)
         if provider == "anthropic":
             return await _list_anthropic_models(api_key)
+        if provider == "gemini":
+            return await _list_gemini_models(api_key)
         return {"valid": False, "models": [], "error": f"Unknown provider: {provider}"}
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
-        msg = "Invalid API key." if code in (401, 403) else f"HTTP {code}"
+        # Google answers a bad key with 400 (API_KEY_INVALID), not 401.
+        bad_key = code in (401, 403) or (provider == "gemini" and code == 400)
+        msg = "Invalid API key." if bad_key else f"HTTP {code}"
         return {"valid": False, "models": [], "error": msg}
     except Exception as exc:
-        return {"valid": False, "models": [], "error": str(exc)}
+        # Never the exception text: it can carry the request, and so the key.
+        logger.warning("Listing %s models failed: %s", provider, type(exc).__name__)
+        return {"valid": False, "models": [], "error": "Could not reach the provider."}
 
 
 async def _list_openai_models(api_key: str) -> dict[str, Any]:
@@ -204,6 +211,40 @@ async def _list_openai_models(api_key: str) -> dict[str, Any]:
                                   "tts", "whisper", "moderation", "transcribe")):
             continue
         models.append({"id": mid, "display_name": mid})
+
+    models.sort(key=lambda x: x["id"], reverse=True)
+    return {"valid": True, "models": models, "error": None}
+
+
+async def _list_gemini_models(api_key: str) -> dict[str, Any]:
+    from agent import llm as llm_config
+
+    models: list[dict[str, str]] = []
+    token = ""
+    async with httpx.AsyncClient() as client:
+        for _ in range(5):  # the list is paged; five pages is far more than it has
+            resp = await client.get(
+                f"{llm_config.GEMINI_BASE_URL}/v1beta/models",
+                # In a header, never the query string: URLs end up in logs.
+                headers={"x-goog-api-key": api_key},
+                params={"pageSize": 200, **({"pageToken": token} if token else {})},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            for m in data.get("models", []):
+                mid = str(m.get("name", "")).removeprefix("models/")
+                if not mid.startswith("gemini-"):
+                    continue
+                if "generateContent" not in m.get("supportedGenerationMethods", []):
+                    continue
+                # Chat models only: no embeddings, speech, image or live-audio variants.
+                if any(x in mid for x in ("embedding", "tts", "image", "audio", "live", "robotics", "computer-use")):
+                    continue
+                models.append({"id": mid, "display_name": m.get("displayName") or mid})
+            token = data.get("nextPageToken", "")
+            if not token:
+                break
 
     models.sort(key=lambda x: x["id"], reverse=True)
     return {"valid": True, "models": models, "error": None}
