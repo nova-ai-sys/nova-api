@@ -7,6 +7,7 @@ file and keeps its text, never a copy of the file.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Optional
 
 import httpx
@@ -127,7 +128,9 @@ async def move_session(session_id: str, request: SessionProject) -> dict[str, An
 
 @router.get("/projects/{project_id}/documents")
 async def list_documents(project_id: str) -> dict[str, Any]:
-    return {"documents": documents.list_documents(await _project(project_id))}
+    project = await _project(project_id)
+    # Reads the project's notes: off the event loop.
+    return {"documents": await asyncio.to_thread(documents.list_documents, project)}
 
 
 @router.post("/projects/{project_id}/documents")
@@ -165,7 +168,8 @@ def _remote_error(exc: Exception) -> HTTPException:
             return HTTPException(status_code=404, detail="File not found")
     if isinstance(exc, httpx.HTTPError):
         return HTTPException(status_code=502, detail="The service could not be reached")
-    raise exc
+    logger.warning("remote document request failed", error=type(exc).__name__)
+    return HTTPException(status_code=502, detail="The service gave an answer NOVA could not use")
 
 
 @router.post("/projects/{project_id}/documents/remote")

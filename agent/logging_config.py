@@ -47,8 +47,11 @@ def configure_logging() -> None:
         shared_processors.append(structlog.processors.format_exc_info)
 
     if is_dev:
+        # Tracebacks without local variables: they would print whatever a
+        # function was holding -- the text of a note, a document, a message.
         renderer: structlog.types.Processor = structlog.dev.ConsoleRenderer(
             colors=sys.stderr.isatty(),
+            exception_formatter=structlog.dev.plain_traceback,
         )
     else:
         renderer = structlog.processors.JSONRenderer()

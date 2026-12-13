@@ -545,6 +545,7 @@ async def oauth_callback(
 @router.delete("/{provider_id}")
 async def disconnect_provider(provider_id: str) -> dict:
     """Remove the stored tokens for a provider."""
+    provider_id = provider_id.lower()
     if get_provider(provider_id) is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id}")
 

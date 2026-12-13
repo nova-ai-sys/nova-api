@@ -105,30 +105,59 @@ async def _migrate_documents(db) -> int:
         "SELECT id, name, file_type FROM documents WHERE status = 'ready' ORDER BY created_at"
     )
     rows = await cursor.fetchall()
-    if not rows:
+    cursor = await db.execute("SELECT COUNT(*) AS n FROM documents")
+    unfinished = (await cursor.fetchone())["n"] - len(rows)
+    if not rows and not unfinished:
         return 0
+    if not rows:
+        raise Incomplete(f"{unfinished} documents were never finished and have no text to move")
     project = next((p for p in await projects.list_projects() if p.name == MIGRATED_PROJECT), None)
     if project is None:
         project = await projects.create_project(MIGRATED_PROJECT)
-    already = {d["name"] for d in documents.list_documents(project)}
+    # Recorded by the old id, not by name: two documents may share a name,
+    # and a run interrupted half-way must not add the first half twice.
+    already = {
+        str(note.meta.get("source_id")).removeprefix(_MARK)
+        for note in get_vault().notes(project=project.slug)
+        if note.type is NoteType.DOCUMENT and str(note.meta.get("source_id", "")).startswith(_MARK)
+    }
+    failed = 0
     for row in rows:
-        name = str(row["name"])
-        if name in already:
+        name, old_id = str(row["name"]), str(row["id"])
+        if old_id in already:
             continue
         upload = _UPLOADS_DIR / f"{row['id']}.{row['file_type']}"
         try:
             if upload.is_file():
-                await documents.add_document(project, name, upload.read_bytes())
+                await documents.add_document(
+                    project, name, upload.read_bytes(), source_id=_MARK + old_id
+                )
                 continue
-        except documents.UnsupportedDocument:
+        except (documents.UnsupportedDocument, OSError):
             pass
-        text = _chunks_from_old_index(str(row["id"]))
+        text = _chunks_from_old_index(old_id)
         if text:
             stem = name.rsplit(".", 1)[0]
-            await documents.add_document(project, f"{stem}.md", text.encode("utf-8"))
-        else:
-            logger.warning("document could not be migrated", name=name)
+            try:
+                await documents.add_document(
+                    project, f"{stem}.md", text.encode("utf-8"), source_id=_MARK + old_id
+                )
+                continue
+            except (documents.UnsupportedDocument, OSError):
+                pass
+        failed += 1
+        logger.warning("document could not be migrated", name=name)
+    if failed or unfinished:
+        raise Incomplete(f"{failed + unfinished} of {len(rows) + unfinished} documents could not be moved")
     return len(rows)
+
+
+#: Marks a document note as moved from the old store, with its old id.
+_MARK = "migrated:"
+
+
+class Incomplete(RuntimeError):
+    """Some rows of a table could not be moved into the brain."""
 
 
 async def run() -> dict[str, int]:
@@ -144,7 +173,16 @@ async def run() -> dict[str, int]:
         ):
             if table not in tables:
                 continue
-            done[table] = await migrate(db)
+            try:
+                done[table] = await migrate(db)
+            except Exception:  # noqa: BLE001
+                # Nothing is dropped that was not moved in full. The table is
+                # set aside under another name -- still there to recover from,
+                # and not tried again on every start.
+                logger.warning("old memory not fully moved; table kept", table=table, exc_info=True)
+                await db.execute(f"ALTER TABLE {table} RENAME TO {table}_unmigrated")
+                await db.commit()
+                continue
             await db.execute(f"DROP TABLE {table}")
             await db.commit()
     finally:

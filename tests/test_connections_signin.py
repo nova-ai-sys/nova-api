@@ -1066,3 +1066,10 @@ async def test_device_flow_keeps_secrets_out_of_the_logs(
     joined = "\n".join(logged)
     for secret in (_DEVICE_CODE["device_code"], "gho_token", "ghr_refresh"):
         assert secret not in joined
+
+
+@pytest.mark.asyncio
+async def test_disconnect_ignores_the_case_of_the_provider_name(api):
+    resp = await api.delete("/api/v1/connections/GitHub")
+    assert resp.status_code == 200
+    assert resp.json()["provider"] == "github"

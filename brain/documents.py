@@ -10,9 +10,12 @@ everything else, and there is no separate knowledge base.
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import re
+import zipfile
+from urllib.parse import quote
 from typing import Any
 
 import httpx
@@ -30,6 +33,15 @@ MAX_FILE_SIZE = 50 * 1024 * 1024
 #: Extracted text beyond this is cut; a note is not a place for a whole archive.
 MAX_TEXT_CHARS = 1_500_000
 _MAX_ROWS_PER_SHEET = 5000
+#: Columns read from a sheet. A stray formatted cell far to the right would
+#: otherwise make every row sixteen thousand cells wide.
+_MAX_COLUMNS = 200
+_MAX_PDF_PAGES = 2000
+#: Word, Excel and PowerPoint files are zip archives. These bound what one
+#: may unpack to, so a small upload cannot expand into gigabytes.
+_MAX_UNPACKED = 200 * 1024 * 1024
+_MAX_UNPACK_RATIO = 150
+_MAX_ARCHIVE_ENTRIES = 5000
 
 ALLOWED = {"pdf", "txt", "md", "docx", "xlsx", "csv", "pptx"}
 
@@ -80,11 +92,34 @@ def _table(rows: list[list[Any]]) -> str:
     return "\n".join(lines)
 
 
+def _check_archive(name: str, data: bytes) -> None:
+    """Refuse an Office file that would unpack to an unreasonable size."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+    except zipfile.BadZipFile:
+        raise UnsupportedDocument(f"'{name}' is not a valid file of its kind.") from None
+    unpacked = sum(entry.file_size for entry in entries)
+    if (
+        len(entries) > _MAX_ARCHIVE_ENTRIES
+        or unpacked > _MAX_UNPACKED
+        or unpacked > max(len(data), 1) * _MAX_UNPACK_RATIO and unpacked > 20 * 1024 * 1024
+    ):
+        raise UnsupportedDocument(f"'{name}' is too large once opened.")
+
+
 def _pdf(data: bytes) -> str:
     import pymupdf
 
+    pages: list[tuple[int, str]] = []
+    size = 0
     with pymupdf.open(stream=data, filetype="pdf") as doc:
-        pages = [(n, page.get_text().strip()) for n, page in enumerate(doc, start=1)]
+        for n, page in enumerate(doc, start=1):
+            if n > _MAX_PDF_PAGES or size > MAX_TEXT_CHARS:
+                break
+            text = page.get_text().strip()
+            size += len(text)
+            pages.append((n, text))
     return "\n\n".join(f"## Page {n}\n\n{text}" for n, text in pages if text)
 
 
@@ -117,12 +152,17 @@ def _xlsx(data: bytes) -> str:
     parts: list[str] = []
     for sheet in book.worksheets:
         rows = []
-        for i, row in enumerate(sheet.iter_rows(values_only=True)):
+        width = 0  # one past the last column that holds anything, in any row
+        for i, row in enumerate(sheet.iter_rows(values_only=True, max_col=_MAX_COLUMNS)):
             if i >= _MAX_ROWS_PER_SHEET:
                 break
-            rows.append(list(row))
-        while rows and rows[0] and all(c is None for c in (r[-1] for r in rows if r)):
-            rows = [r[:-1] for r in rows]
+            cells = list(row)
+            for position in range(len(cells) - 1, width - 1, -1):
+                if cells[position] is not None:
+                    width = position + 1
+                    break
+            rows.append(cells)
+        rows = [r[:width] for r in rows]
         table = _table(rows)
         if table:
             parts.append(f"## {sheet.title}\n\n{table}")
@@ -171,6 +211,8 @@ def extract_text(name: str, data: bytes) -> str:
             f"'{ext or name}' files are not supported. Supported: {', '.join(sorted(ALLOWED))}."
         )
     try:
+        if ext in ("docx", "xlsx", "pptx"):
+            _check_archive(name, data)
         if ext == "pdf":
             text = _pdf(data)
         elif ext == "docx":
@@ -198,20 +240,36 @@ def extract_text(name: str, data: bytes) -> str:
 # ── Notes ────────────────────────────────────────────────────────────
 
 
+def _number(value: Any) -> int:
+    """A count from front matter, which a person may have edited into anything."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    try:
+        return max(int(value), 0)
+    except (ValueError, OverflowError):
+        return 0
+
+
+def _word(value: Any) -> str:
+    if isinstance(value, bool) or value is None or isinstance(value, (list, dict, set, tuple, bytes)):
+        return ""
+    return str(value)[:2000]
+
+
 def _as_document(note: Note, project: Project) -> dict[str, Any]:
     meta = note.meta
     return {
         "id": note.id,
         "project_id": project.id,
-        "name": str(meta.get("title") or note.title),
-        "kind": str(meta.get("kind") or "upload"),
-        "mime": str(meta.get("mime") or ""),
-        "size": int(meta.get("size") or 0),
-        "chunks": int(meta.get("chunks") or 0),
+        "name": note.title,
+        "kind": _word(meta.get("kind")) or "upload",
+        "mime": _word(meta.get("mime")),
+        "size": _number(meta.get("size")),
+        "chunks": _number(meta.get("chunks")),
         "note_path": note.path,
-        "source_url": meta.get("source_url"),
+        "source_url": _word(meta.get("source_url")) or None,
         "status": "ready",
-        "added_at": str(meta.get("created") or ""),
+        "added_at": _word(meta.get("created")),
     }
 
 
@@ -226,7 +284,9 @@ def list_documents(project: Project) -> list[dict[str, Any]]:
 
 
 def count_documents(slug: str) -> int:
-    return sum(1 for n in get_vault().notes(project=slug) if n.type is NoteType.DOCUMENT)
+    """How many documents a project has, by where they are filed: no note is read."""
+    prefix = f"projects/{slug}/documents/"
+    return sum(1 for path in get_vault().paths(project=slug) if path.startswith(prefix))
 
 
 async def add_document(
@@ -240,7 +300,8 @@ async def add_document(
     """Read ``data`` and keep its text as a note in the project. The bytes are dropped."""
     if len(data) > MAX_FILE_SIZE:
         raise UnsupportedDocument(f"'{name}' is larger than {MAX_FILE_SIZE // (1024 * 1024)} MB.")
-    text = extract_text(name, data)
+    # Parsing is slow, pure CPU: in a thread, so chats keep streaming.
+    text = await asyncio.to_thread(extract_text, name, data)
     from brain.index import chunk_text
 
     vault = get_vault()
@@ -327,7 +388,9 @@ async def list_remote_files(provider: str, query: str = "") -> list[dict[str, An
             ]
         if provider == "microsoft":
             if query.strip():
-                safe = query.strip().replace("'", "''")
+                # Quoted whole: the text sits in the URL's path, where a "/"
+                # or "?" would otherwise turn it into a different request.
+                safe = quote(query.strip().replace("'", "''"), safe="")
                 url = f"{_GRAPH}/me/drive/root/search(q='{safe}')"
             else:
                 url = f"{_GRAPH}/me/drive/recent"
@@ -345,7 +408,7 @@ async def list_remote_files(provider: str, query: str = "") -> list[dict[str, An
 
 async def add_remote_document(project: Project, provider: str, file_id: str) -> dict[str, Any]:
     """Read a Drive or OneDrive file into the project."""
-    if not re.fullmatch(r"[A-Za-z0-9_!.\-]{1,200}", file_id or ""):
+    if not re.fullmatch(r"[A-Za-z0-9_!.\-]{1,200}", file_id or "") or not re.search(r"[A-Za-z0-9]", file_id):
         raise UnsupportedDocument("That file id is not valid.")
     token = await _token(provider)
     headers = {"Authorization": f"Bearer {token}"}
