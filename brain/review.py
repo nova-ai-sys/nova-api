@@ -154,7 +154,16 @@ def _fingerprint(a: dict[str, str], b: dict[str, str]) -> str:
 
 
 async def _open_review(summary: str, a: dict[str, str], b: dict[str, str]) -> bool:
-    """Record a contradiction unless it was already raised. Returns True if new."""
+    """Record a contradiction unless it was already raised. Returns True if new.
+
+    Two notes that disagree are found from both sides (each is checked against
+    the other), with different excerpts and so different fingerprints. One
+    question per pair of notes is enough: the answer overrides both.
+    """
+    pair = {a["path"], b["path"]}
+    for waiting in await list_reviews("open"):
+        if {source.get("path") for source in waiting["sources"]} == pair:
+            return False
     db = await get_db()
     try:
         cursor = await db.execute(

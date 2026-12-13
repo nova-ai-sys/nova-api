@@ -196,6 +196,13 @@ async def test_two_contradicting_notes_open_one_review_with_both_sources(vault, 
     assert await review.count_open() == 1
 
 
+async def test_the_same_two_notes_checked_from_the_other_side_ask_only_once(vault, index):
+    await _two_addresses(vault, index)
+    assert await review.check_note("memories/move.md", llm=FakeLLM(_contradiction())) == 1
+    assert await review.check_note("memories/office.md", llm=FakeLLM(_contradiction())) == 0
+    assert await review.count_open() == 1
+
+
 async def test_no_contradiction_no_review(vault, index):
     await _two_addresses(vault, index)
     assert await review.check_note("memories/move.md", llm=FakeLLM('{"contradictions": []}')) == 0
