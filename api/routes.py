@@ -721,6 +721,18 @@ def _sse(data: dict) -> str:
     return f"data: {json.dumps(data)}\n\n"
 
 
+def _block_text(token: Any) -> str:
+    """The text of a streamed token that arrived as content blocks. Not stripped:
+    the spaces between words travel at the edges of tokens."""
+    if not isinstance(token, list):
+        return ""
+    return "".join(
+        b if isinstance(b, str) else b.get("text", "")
+        for b in token
+        if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") == "text")
+    )
+
+
 class _TokenStreamHandler(AsyncCallbackHandler):
     """LangChain callback that pushes each LLM token into an asyncio.Queue.
 
@@ -737,7 +749,9 @@ class _TokenStreamHandler(AsyncCallbackHandler):
         # assistant message instead of vanishing from the history.
         self.tokens: list[str] = []
 
-    async def on_llm_new_token(self, token: str, **kwargs: Any) -> None:
+    async def on_llm_new_token(self, token: Any, **kwargs: Any) -> None:
+        # Gemini sends a token as a list of content blocks, not a string.
+        token = token if isinstance(token, str) else _block_text(token)
         if token:
             self.tokens.append(token)
             await self.buffer.put({"type": "token", "content": token})

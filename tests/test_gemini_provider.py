@@ -122,3 +122,28 @@ async def test_the_stored_key_is_used_when_none_is_typed(monkeypatch):
     monkeypatch.setattr(ollama_service.httpx, "AsyncClient", _client([_Reply(200, {"models": []})], seen))
     assert (await ollama_service.list_provider_models("gemini", None))["valid"] is True
     assert seen[0]["headers"]["x-goog-api-key"] == "stored-key"
+
+
+def test_cloud_models_stream_and_reasoning_off_asks_gemini_not_to_think(clean, monkeypatch):
+    monkeypatch.setattr(llm, "REASONING", False)
+    assert llm.reinitialize_llm(provider="gemini", model_name="gemini-3.5-flash", gemini_api_key="AIza-test-key-0123456789")
+    model = llm.get_llm()
+    assert model.streaming is True and model.thinking_budget == 0
+    monkeypatch.setattr(llm, "REASONING", None)
+    assert llm.reinitialize_llm()
+    assert llm.get_llm().thinking_budget is None
+
+
+@pytest.mark.asyncio
+async def test_tokens_that_arrive_as_content_blocks_reach_the_chat_as_text():
+    import asyncio
+
+    from api.routes import _TokenStreamHandler
+
+    queue: asyncio.Queue = asyncio.Queue()
+    handler = _TokenStreamHandler(queue)
+    await handler.on_llm_new_token([{"type": "text", "text": "Hola "}])
+    await handler.on_llm_new_token([{"type": "thinking", "thinking": "hmm"}])
+    await handler.on_llm_new_token("mundo")
+    await handler.on_llm_new_token([])
+    assert handler.partial_text == "Hola mundo" and queue.qsize() == 2

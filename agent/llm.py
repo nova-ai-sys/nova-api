@@ -254,6 +254,12 @@ def _build_ollama_kwargs() -> dict:
     return kwargs
 
 
+# Cloud models answer in one piece unless asked to stream, even though the chat
+# listens for tokens: the reply then appears all at once after a long silence.
+# (ChatOllama streams by itself.)
+_STREAM_CLOUD = True
+
+
 def _build_llm() -> Any | None:
     """Construct the LLM client for the active provider (or ``None`` on failure)."""
     try:
@@ -269,6 +275,7 @@ def _build_llm() -> Any | None:
                 api_key=OPENAI_API_KEY,
                 base_url=OPENAI_BASE_URL,
                 timeout=LLM_TIMEOUT,
+                streaming=_STREAM_CLOUD,
             )
 
         if PROVIDER == "anthropic":
@@ -284,6 +291,7 @@ def _build_llm() -> Any | None:
                 api_key=ANTHROPIC_API_KEY,
                 base_url=ANTHROPIC_BASE_URL,
                 timeout=LLM_TIMEOUT,
+                streaming=_STREAM_CLOUD,
                 max_tokens=4096,
             )
 
@@ -293,12 +301,18 @@ def _build_llm() -> Any | None:
                 return None
             from langchain_google_genai import ChatGoogleGenerativeAI
 
+            # Gemini models think before they write, which is most of the wait
+            # on a short question. ``NOVA_REASONING=false`` asks for none; left
+            # unset, the model decides. (Some models refuse to think less.)
+            thinking = {"thinking_budget": 0} if REASONING is False else {}
             return ChatGoogleGenerativeAI(
+                **thinking,
                 model=MODEL_NAME,
                 temperature=TEMPERATURE,
                 google_api_key=GEMINI_API_KEY,
                 base_url=GEMINI_BASE_URL,
                 timeout=LLM_TIMEOUT,
+                streaming=_STREAM_CLOUD,
             )
 
         # Default: Ollama (local)
