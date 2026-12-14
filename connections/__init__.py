@@ -37,8 +37,9 @@ from dotenv import load_dotenv
 # ``NOVA_ENCRYPTION_KEY`` — and this package is also imported by processes that
 # never go through the API: the standalone MCP servers in
 # ``nova_mcp/servers/`` and the CLI. Without this they would fall back to the
-# auto-generated ``data/.connection_key`` and be unable to decrypt anything the
-# API stored, reporting every service as disconnected.
+# key in the keychain or the per-user key file (``connections.crypto``) and be
+# unable to decrypt anything the API stored with ``NOVA_ENCRYPTION_KEY``,
+# reporting every service as disconnected.
 load_dotenv()
 
 from connections.credentials import (  # noqa: E402  (must follow load_dotenv)

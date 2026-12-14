@@ -8,7 +8,21 @@ else runs.
 
 from __future__ import annotations
 
+import os
+import tempfile
+
 import pytest
+
+# Set before any test module imports the app: ``agent.llm`` reads (and
+# migrates) the settings file at import time, and ``connections.crypto`` would
+# otherwise look for the encryption key in the owner's keychain, the per-user
+# key folder and ``data/.connection_key``. None of them may be touched.
+_IMPORT_DIR = tempfile.mkdtemp(prefix="nova-tests-")
+os.environ["NOVA_SETTINGS_PATH"] = os.path.join(_IMPORT_DIR, "settings.json")
+os.environ["NOVA_KEYCHAIN"] = "off"
+os.environ["NOVA_KEY_DIR"] = os.path.join(_IMPORT_DIR, "keys")
+os.environ["NOVA_LEGACY_KEY_FILE"] = os.path.join(_IMPORT_DIR, "legacy.key")
+os.environ["CONNECTIONS_DB_PATH"] = os.path.join(_IMPORT_DIR, "connections.db")
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +47,15 @@ def isolate_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("NOVA_WORKSPACE_DIR", str(tmp_path / "workspace"))
     # The brain is the user's memory; never the real nova-sys folder.
     monkeypatch.setenv("NOVA_SYS_DIR", str(tmp_path / "nova-sys"))
+
+    # The encryption key: never the real keychain, key folder or data/ file,
+    # and a fresh one per test unless the test sets NOVA_ENCRYPTION_KEY.
+    from connections import crypto
+
+    monkeypatch.setenv("NOVA_KEYCHAIN", "off")
+    monkeypatch.setenv("NOVA_KEY_DIR", str(tmp_path / "keys"))
+    monkeypatch.setenv("NOVA_LEGACY_KEY_FILE", str(tmp_path / "legacy-data" / ".connection_key"))
+    monkeypatch.setattr(crypto, "_fernet", None)
 
     # Settings changed through reinitialize_llm are persisted; never into the
     # owner's real data/settings.json. Routing starts off whatever that file
