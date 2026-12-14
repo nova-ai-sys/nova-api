@@ -53,7 +53,14 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 
-(cd "$API_DIR" && exec uv run uvicorn api.main:app --reload --host 0.0.0.0 --port 8000 --reload-exclude .venv) &
+# This machine only, unless the owner opts in: the API has no login.
+# NOVA_ALLOW_LAN=true also makes Vite listen on the network (vite.config.ts).
+case "${NOVA_ALLOW_LAN:-}" in
+  true|1|yes|on) API_HOST="${NOVA_HOST:-0.0.0.0}" ;;
+  *) API_HOST="${NOVA_HOST:-127.0.0.1}" ;;
+esac
+
+(cd "$API_DIR" && exec uv run uvicorn api.main:app --reload --host "$API_HOST" --port 8000 --reload-exclude .venv) &
 pids+=($!)
 (cd "$UI_DIR" && exec npm run dev) &
 pids+=($!)

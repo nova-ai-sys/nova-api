@@ -29,8 +29,18 @@ services:
       NOVA_WORKSPACE_DIR: /workspace
       NOVA_SYS_DIR: /nova-sys
       NOVA_PUBLIC_URL: ${NOVA_PUBLIC_URL:-http://localhost:5173}
+      # No keychain in a container: the encryption key lives in its own
+      # volume below, apart from data/ (see connections/crypto.py).
+      NOVA_KEYCHAIN: "off"
+      NOVA_KEY_DIR: /keys
+    # The API listens on 0.0.0.0 *inside* the container (it must, to be
+    # reached from the ui container) but publishes no port: the UI proxies it.
+    # To call it from this machine directly, publish it on loopback only:
+    # ports:
+    #   - "127.0.0.1:8000:8000"
     volumes:
       - ${NOVA_DATA_DIR:-./data}:/app/data
+      - keys:/keys
       - ${NOVA_WORKSPACE:-${HOME}/NOVA}:/workspace:ro
       # The brain: the same folder NOVA uses natively, so notes edited in
       # Obsidian on this machine are the ones the container reads. The code
@@ -48,9 +58,9 @@ services:
     build: ../nova-frontend
     image: nova-frontend:local
     ports:
-      # All interfaces on purpose, so a phone on the same Wi-Fi can open it.
-      # Use "127.0.0.1:5173:80" to keep it to this machine.
-      - "${NOVA_UI_PORT:-5173}:80"
+      # This machine only: NOVA has no login. To open it from a phone on the
+      # same Wi-Fi, set NOVA_UI_BIND=0.0.0.0 *and* NOVA_ALLOW_LAN=true in .env.
+      - "${NOVA_UI_BIND:-127.0.0.1}:${NOVA_UI_PORT:-5173}:80"
     depends_on:
       api:
         condition: service_healthy
@@ -96,3 +106,6 @@ networks:
 
 volumes:
   ollama:
+  # The token encryption key, kept apart from data/ so a copy of one does not
+  # carry the other.
+  keys:

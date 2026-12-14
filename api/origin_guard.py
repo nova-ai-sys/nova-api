@@ -7,7 +7,9 @@ and this middleware closes both.
 *DNS rebinding.* A hostile page can point its own domain at ``127.0.0.1``
 and then talk to the API "same origin", past CORS. Such a request still
 carries the page's domain in ``Host``, so any ``Host`` that is not this
-machine, the home network or a configured public address is refused (421).
+machine or a configured public address is refused (421). Addresses on the
+home network (192.168.x.x, 10.x.x.x, ``*.local``...) are refused too unless
+``NOVA_ALLOW_LAN=true``: there is no login, so the LAN is opt-in.
 
 *Cross-site requests.* A page cannot read another origin's responses, but a
 "simple" POST is sent anyway. A request that changes something and names an
@@ -57,17 +59,29 @@ def _configured_hosts() -> set[str]:
     return hosts
 
 
+def lan_allowed() -> bool:
+    """Whether the owner opted in to reaching NOVA from the local network."""
+    return os.getenv("NOVA_ALLOW_LAN", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def host_allowed(host: str) -> bool:
-    """Whether ``host`` (no port) is this machine, its network or configured."""
+    """Whether ``host`` (no port) is this machine, configured, or (opt-in) the LAN."""
     if not host:
         return False
-    if host in _INTERNAL_HOSTS or host.endswith(".local") or host.endswith(".localhost"):
+    if host in _INTERNAL_HOSTS or host.endswith(".localhost"):
         return True
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        return host in _configured_hosts()
-    return address.is_loopback or address.is_private or address.is_link_local
+        if host in _configured_hosts():
+            return True
+        return lan_allowed() and host.endswith(".local")
+    if address.is_loopback:
+        return True
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        if address.ipv4_mapped.is_loopback:
+            return True
+    return lan_allowed() and (address.is_private or address.is_link_local)
 
 
 def origin_allowed(origin: str, request_host: str) -> bool:

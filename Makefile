@@ -11,8 +11,13 @@ install: ## Install dependencies
 	@echo ""
 	@echo "✅ Dependencies installed. Run 'make api' to start the backend."
 
-api: ## Run the FastAPI backend (port 8000)
-	@uv run uvicorn api.main:app --reload --host 0.0.0.0 --port 8000 --reload-exclude .venv
+# This machine only by default: the API has no login. NOVA_ALLOW_LAN=true opens
+# it to the local network (and lets its origin guard accept LAN addresses);
+# NOVA_HOST picks the address explicitly.
+NOVA_HOST ?= $(if $(filter true 1 yes on,$(NOVA_ALLOW_LAN)),0.0.0.0,127.0.0.1)
+
+api: ## Run the FastAPI backend (127.0.0.1:8000; NOVA_ALLOW_LAN=true for the LAN)
+	@uv run uvicorn api.main:app --reload --host $(NOVA_HOST) --port 8000 --reload-exclude .venv
 
 dev: ## Run the API and the web UI natively, together (Ctrl+C stops both)
 	@./scripts/dev.sh
