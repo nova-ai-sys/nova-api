@@ -544,7 +544,12 @@ async def oauth_callback(
 
 @router.delete("/{provider_id}")
 async def disconnect_provider(provider_id: str) -> dict:
-    """Remove the stored tokens for a provider."""
+    """Revoke NOVA's access at the provider (best effort), then delete the tokens.
+
+    The tokens are deleted here whatever the provider answers. ``revoked``
+    says whether the provider confirmed; when it did not, ``manage_url`` is
+    the page where the user can remove NOVA's access themselves.
+    """
     provider_id = provider_id.lower()
     if get_provider(provider_id) is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id}")
@@ -553,6 +558,21 @@ async def disconnect_provider(provider_id: str) -> dict:
     # user's back after they asked to disconnect.
     device.cancel_device_flow(provider_id.lower(), LOCAL_USER_ID)
 
+    from connections.revoke import revoke
+
+    try:
+        existing = await get_connection(provider_id, LOCAL_USER_ID)
+    except Exception as exc:
+        logger.warning("could not read the connection to revoke", provider=provider_id, error=type(exc).__name__)
+        existing = None
+    revocation = await revoke(existing)
+
     deleted = await delete_connection(provider_id, LOCAL_USER_ID)
     await _rebind_service_tools()
-    return {"provider": provider_id, "disconnected": deleted}
+    return {
+        "provider": provider_id,
+        "disconnected": deleted,
+        "revoked": revocation.revoked,
+        "revocation": revocation.status,
+        "manage_url": revocation.manage_url,
+    }
