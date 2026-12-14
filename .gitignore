@@ -12,6 +12,8 @@ __pycache__/
 
 # Data & storage
 data/
+# MCP servers are the user's own choice; mcp_servers.example.json shows the format.
+mcp_servers.json
 # Backups taken when moving an installation: same live tokens as data/.
 data.bak-*/
 

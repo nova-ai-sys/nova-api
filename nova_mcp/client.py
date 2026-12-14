@@ -4,6 +4,9 @@ Loads tools from external MCP servers and converts them into LangChain
 tools that can be added to the NOVA agent graph.
 
 Servers are configured via a ``mcp_servers.json`` file at the project root.
+None is configured by default, so NOVA connects to no remote server unless
+the user adds one; ``mcp_servers.example.json`` shows the format. The file
+is not tracked by git.
 """
 
 import json
