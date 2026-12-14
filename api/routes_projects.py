@@ -8,7 +8,7 @@ file and keeps its text, never a copy of the file.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 import httpx
 import structlog
@@ -40,6 +40,14 @@ class ProjectUpdate(BaseModel):
 
 class SessionProject(BaseModel):
     project_id: Optional[str] = Field(None, max_length=64)
+
+
+# Enough for any project a person keeps; the interface sends larger selections in parts.
+MAX_BULK_DELETE = 200
+
+
+class DocumentIds(BaseModel):
+    ids: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(..., min_length=1, max_length=MAX_BULK_DELETE)
 
 
 class RemoteDocument(BaseModel):
@@ -190,6 +198,14 @@ async def remote_files(provider: str, q: str = Query("", max_length=200)) -> dic
         return {"files": await documents.list_remote_files(provider, q)}
     except Exception as exc:
         raise _remote_error(exc) from None
+
+
+@router.post("/projects/{project_id}/documents/delete")
+async def delete_documents(project_id: str, request: DocumentIds) -> dict[str, list[str]]:
+    """Delete several documents at once; the brain index syncs once, not per document."""
+    project = await _project(project_id)
+    deleted, failed = await documents.delete_documents(project, request.ids)
+    return {"deleted": deleted, "failed": failed}
 
 
 @router.delete("/projects/{project_id}/documents/{document_id}")

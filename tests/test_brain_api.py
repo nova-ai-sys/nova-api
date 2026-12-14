@@ -212,6 +212,49 @@ def test_documents_are_uploaded_listed_and_deleted_per_project(client):
     assert client.delete(f"/api/v1/projects/{pid}/documents/{doc['id']}").json() == {"deleted": True}
 
 
+def test_several_documents_are_deleted_together_and_the_index_syncs_once(client, monkeypatch):
+    pid = client.post("/api/v1/projects", json={"name": "Alpha"}).json()["id"]
+    other = client.post("/api/v1/projects", json={"name": "Beta"}).json()["id"]
+
+    def upload(project_id, name):
+        url = f"/api/v1/projects/{project_id}/documents"
+        return client.post(url, files={"file": (name, f"# {name}\n\nSome text.".encode(), "text/markdown")}).json()
+
+    a, b, c = (upload(pid, f"{n}.md") for n in ("a", "b", "c"))
+    foreign = upload(other, "theirs.md")
+    syncs = []
+    original = service._index.sync
+
+    async def counting_sync(*args, **kwargs):
+        syncs.append(1)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(service._index, "sync", counting_sync)
+    url = f"/api/v1/projects/{pid}/documents/delete"
+    body = client.post(url, json={"ids": [a["id"], foreign["id"], "nope", b["id"], a["id"]]}).json()
+
+    assert body == {"deleted": [a["id"], b["id"]], "failed": [foreign["id"], "nope"]}
+    assert len(syncs) == 1
+    assert [d["id"] for d in client.get(f"/api/v1/projects/{pid}/documents").json()["documents"]] == [c["id"]]
+    # The other project's document, and its note in the brain, are untouched.
+    assert [d["id"] for d in client.get(f"/api/v1/projects/{other}/documents").json()["documents"]] == [foreign["id"]]
+    assert client.get(f"{B}/note", params={"path": a["note_path"]}).status_code == 404
+    assert client.get(f"{B}/note", params={"path": foreign["note_path"]}).status_code == 200
+
+    # Nothing matched: nothing deleted, no sync.
+    assert client.post(url, json={"ids": ["nope"]}).json() == {"deleted": [], "failed": ["nope"]}
+    assert len(syncs) == 1
+
+
+def test_bulk_delete_refuses_bad_requests(client):
+    pid = client.post("/api/v1/projects", json={"name": "Alpha"}).json()["id"]
+    url = f"/api/v1/projects/{pid}/documents/delete"
+    assert client.post(url, json={"ids": []}).status_code == 422
+    assert client.post(url, json={"ids": [f"d{i}" for i in range(201)]}).status_code == 422
+    assert client.post(url, json={"ids": [""]}).status_code == 422
+    assert client.post("/api/v1/projects/nope/documents/delete", json={"ids": ["x"]}).status_code == 404
+
+
 def test_bad_uploads_are_refused(client):
     pid = client.post("/api/v1/projects", json={"name": "Alpha"}).json()["id"]
     url = f"/api/v1/projects/{pid}/documents"

@@ -334,16 +334,41 @@ async def add_document(
 
 
 async def delete_document(project: Project, document_id: str) -> bool:
+    deleted, _ = await delete_documents(project, [document_id])
+    return bool(deleted)
+
+
+async def delete_documents(project: Project, document_ids: list[str]) -> tuple[list[str], list[str]]:
+    """Delete documents of ``project`` -- each is its note in the brain -- and sync once.
+
+    Only the project's own document notes can match, so an id from another
+    project, or of a note that is not a document, deletes nothing and is
+    reported as failed. Returns ``(deleted, failed)`` in the order asked.
+    """
+    wanted = list(dict.fromkeys(document_ids))
     vault = get_vault()
-    for note in vault.notes(project=project.slug):
-        if note.type is NoteType.DOCUMENT and note.id == document_id:
-            try:
-                vault.delete(note.path)
-            except NoteNotFound:
-                return False
-            await get_index().sync()
-            return True
-    return False
+    paths = {
+        note.id: note.path
+        for note in vault.notes(project=project.slug)
+        if note.type is NoteType.DOCUMENT and note.id in wanted
+    }
+    deleted: list[str] = []
+    failed: list[str] = []
+    for document_id in wanted:
+        path = paths.get(document_id)
+        if path is None:
+            failed.append(document_id)
+            continue
+        try:
+            vault.delete(path)
+        except NoteNotFound:
+            failed.append(document_id)
+            continue
+        deleted.append(document_id)
+    if deleted:
+        await get_index().sync()
+        logger.info("documents deleted", project=project.slug, count=len(deleted))
+    return deleted, failed
 
 
 # ── Drive and OneDrive ───────────────────────────────────────────────
