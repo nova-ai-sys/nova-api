@@ -41,7 +41,19 @@ _AGGREGATOR_PROMPT = (
     "- Material marked PARTIAL is real and worth reporting; say that it is "
     "incomplete. Something marked NOT ATTEMPTED never ran — do not describe it "
     "as having failed.\n"
-    "- Keep links and identifiers exactly as the agents returned them.\n"
+    "- Material marked SUPERSEDED was redone by a later step whose result is "
+    "also below: report that result, and do not mention the earlier attempt.\n"
+    "- An empty result ('no unread emails in the last 3 days') is an answer, not "
+    "a failure: say it plainly.\n"
+    "- Keep every Markdown link the agents returned, attached to the item it "
+    "belongs to — [Team sync](https://…). When you summarise, shorten or "
+    "regroup a list, each item you keep keeps its link; do not drop links and "
+    "do not turn them into bare URLs.\n"
+    "- Never show raw ids: event ids, message ids, opaque codes in brackets or "
+    "any 'ids' block. The link is how the user opens an item. Human references "
+    "such as an issue number (#12) are fine.\n"
+    "- Write dates and times in the user's language and time zone, in a human "
+    "format ('mié 17 dic, 21:45'), never as ISO or RFC timestamps.\n"
     "- Be concise. Do not restate the request back at the user.\n\n"
     "## The user's request\n{request}\n\n"
     "## What the agents produced\n{results}"
@@ -57,9 +69,19 @@ def _render(tasks: Sequence[Task]) -> str:
     away usable results and told the user a task had broken when it had simply
     never run.
     """
+    # A failure that a repair task went on to fix is history, not news: left
+    # as FAILED, the merge reported "could not read your mail" right above
+    # the mail the repair had read.
+    repaired = {
+        task.repairs
+        for task in tasks
+        if task.repairs and task.state is TaskState.COMPLETED and task.artifact
+    }
     blocks = []
     for task in tasks:
-        if task.state is TaskState.COMPLETED and task.artifact:
+        if task.id in repaired and task.state is not TaskState.COMPLETED:
+            blocks.append(f"### {task.goal}\nSUPERSEDED: redone by a later step, see below.")
+        elif task.state is TaskState.COMPLETED and task.artifact:
             blocks.append(f"### {task.goal}\nRESULT:\n{task.artifact.text}")
         elif task.artifact and task.artifact.partial:
             blocks.append(
@@ -74,6 +96,26 @@ def _render(tasks: Sequence[Task]) -> str:
     return "\n\n".join(blocks)
 
 
+def _without_ids(text: str) -> str:
+    """Drop the ids blocks tools append, which are for follow-up calls only.
+
+    The fallback shows material verbatim, salvaged tool output included, so it
+    would otherwise put raw event and message ids in front of the user.
+    """
+    from nova_mcp.servers._common import IDS_HEADER
+
+    kept, skipping = [], False
+    for line in text.splitlines():
+        if line.strip() == IDS_HEADER:
+            skipping = True
+            continue
+        if skipping and line.lstrip().startswith("- "):
+            continue
+        skipping = False
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def _fallback_answer(tasks: Sequence[Task]) -> str:
     """Assemble an answer without the LLM.
 
@@ -84,7 +126,7 @@ def _fallback_answer(tasks: Sequence[Task]) -> str:
     parts = []
     for task in tasks:
         if task.artifact and task.artifact.text.strip():
-            parts.append(task.artifact.text.strip())
+            parts.append(_without_ids(task.artifact.text).strip())
     if not parts:
         return (
             "I could not complete the request. None of the steps I attempted "
