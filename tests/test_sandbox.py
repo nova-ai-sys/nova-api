@@ -68,6 +68,7 @@ def test_import_guard_blocks_networking_in_subprocess_mode():
 
 def test_tool_reports_errors_from_the_code(monkeypatch):
     monkeypatch.setenv("CODE_EXEC_MODE", "subprocess")
+    monkeypatch.setenv("NOVA_CONFIRM_ACTIONS", "off")
     out = execute_python.invoke({"code": "raise ValueError('boom')"})
     assert "ValueError: boom" in out
     assert "[exit code: 1]" in out
@@ -119,3 +120,93 @@ def test_traceback_starts_at_the_users_code():
     assert result.exit_code == 1
     assert 'File "main.py", line 2' in result.stderr
     assert "runpy" not in result.stderr
+
+
+# ── Default mode, confirmation, and the macOS sandbox ──────────────
+
+
+def test_the_default_is_the_macos_sandbox_where_there_is_one(monkeypatch):
+    monkeypatch.delenv("CODE_EXEC_MODE", raising=False)
+    monkeypatch.setattr(code_executor, "seatbelt_available", lambda: True)
+    assert code_executor.get_mode() == "seatbelt"
+    monkeypatch.setattr(code_executor, "seatbelt_available", lambda: False)
+    assert code_executor.get_mode() == "subprocess"
+    monkeypatch.setenv("CODE_EXEC_MODE", "seatbelt")
+    assert code_executor.get_mode() == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_unsandboxed_code_waits_for_the_user_and_runs_as_shown(monkeypatch):
+    from agent import actions
+
+    monkeypatch.setenv("CODE_EXEC_MODE", "subprocess")
+    monkeypatch.setenv("NOVA_CONFIRM_ACTIONS", "on")
+    # Registered on import; another test may have cleared the registry since.
+    monkeypatch.setitem(actions._registry, "execute_python", code_executor._run_confirmed)
+    out = execute_python.invoke({"code": "print(6 * 7)"})
+    assert out.startswith("ACTION_PENDING_CONFIRMATION")
+
+    [pending] = actions.list_actions()
+    assert pending["tool"] == "execute_python" and pending["args"] == {"code": "print(6 * 7)"}
+    done = await actions.confirm(pending["id"])
+    assert done["status"] == "done" and done["result"] == "42"
+
+
+def test_sandboxed_modes_do_not_ask(monkeypatch):
+    monkeypatch.setenv("NOVA_CONFIRM_ACTIONS", "on")
+    assert not code_executor.needs_confirmation("seatbelt")
+    assert not code_executor.needs_confirmation("sandbox")
+    assert code_executor.needs_confirmation("subprocess")
+    monkeypatch.setenv("NOVA_CONFIRM_ACTIONS", "off")
+    assert not code_executor.needs_confirmation("subprocess")
+
+
+seatbelt_only = pytest.mark.skipif(
+    not code_executor.seatbelt_available(), reason="needs macOS sandbox-exec"
+)
+
+
+@seatbelt_only
+def test_seatbelt_runs_code_without_network(monkeypatch):
+    monkeypatch.setenv("CODE_EXEC_MODE", "seatbelt")
+    code = (
+        "import socket, urllib.parse\n"
+        "try:\n"
+        "    socket.create_connection(('1.1.1.1', 80), timeout=3)\n"
+        "    print('NETWORK OPEN')\n"
+        "except OSError:\n"
+        "    print('no network')\n"
+    )
+    assert execute_python.invoke({"code": code}) == "no network"
+
+
+@seatbelt_only
+def test_seatbelt_hides_files_outside_the_workspace(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODE_EXEC_MODE", "seatbelt")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("private")
+    inside = tmp_path / "workspace" / "data.txt"
+    inside.parent.mkdir(exist_ok=True)
+    inside.write_text("shared")
+    home = os.path.expanduser("~")
+    code = (
+        "import os\n"
+        f"print(open({str(inside)!r}).read())\n"
+        f"for path in ({str(outside)!r},):\n"
+        "    try:\n"
+        "        open(path).read(); print('READ', path)\n"
+        "    except OSError:\n"
+        "        print('hidden')\n"
+        "try:\n"
+        f"    os.listdir({home!r}); print('HOME OPEN')\n"
+        "except OSError:\n"
+        "    print('home hidden')\n"
+        "try:\n"
+        f"    open({str(tmp_path / 'written.txt')!r}, 'w'); print('WROTE OUTSIDE')\n"
+        "except OSError:\n"
+        "    print('read-only')\n"
+        "open('mine.txt', 'w').write('ok'); print(open('mine.txt').read())\n"
+    )
+    out = execute_python.invoke({"code": code})
+    assert out.split() == ["shared", "hidden", "home", "hidden", "read-only", "ok"]
+    assert not (tmp_path / "written.txt").exists()

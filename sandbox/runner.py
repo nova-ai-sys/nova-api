@@ -99,6 +99,56 @@ except BaseException as _e:
 """
 
 
+#: macOS's built-in sandbox (Seatbelt). Deprecated as a public tool but
+#: shipped with every macOS and used by the system itself; nothing to install.
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+
+def seatbelt_available() -> bool:
+    return sys.platform == "darwin" and os.access(SANDBOX_EXEC, os.X_OK)
+
+
+def _sb_path(path: str) -> str:
+    """A path as an SBPL string literal."""
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def seatbelt_profile(workdir: str, readable: list[str], hidden: list[str]) -> str:
+    """The Seatbelt policy for one run.
+
+    - no network at all, local sockets included;
+    - writes only inside the run's own temporary directory;
+    - nothing under the user's home or the temp folder is readable, except
+      the run's directory and ``readable`` (Python itself, the workspace);
+    - ``hidden`` stays unreadable even inside those (NOVA's data, its key).
+    """
+    def subpaths(paths):
+        # Both spellings: a symlink is checked under its own path, the file
+        # it points to under the resolved one.
+        forms = []
+        for p in paths:
+            if p:
+                for form in (os.path.abspath(p), os.path.realpath(p)):
+                    if form not in forms:
+                        forms.append(form)
+        return " ".join(f"(subpath {_sb_path(p)})" for p in forms)
+
+    home = os.path.expanduser("~")
+    tmp_root = os.path.dirname(os.path.realpath(workdir))
+    rules = [
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+        "(deny file-write*)",
+        f'(allow file-write* {subpaths([workdir])} (literal "/dev/null") (literal "/dev/zero"))',
+        f"(deny file-read* {subpaths([home, tmp_root, '/Volumes'])})",
+        f"(allow file-read* {subpaths([workdir, *readable])})",
+    ]
+    if any(hidden):
+        rules.append(f"(deny file-read* {subpaths(hidden)})")
+    return "\n".join(rules) + "\n"
+
+
 @dataclass
 class RunResult:
     stdout: str
@@ -127,8 +177,13 @@ def run_code(
     guard_imports: bool = False,
     extra_env: dict | None = None,
     python: str = sys.executable,
+    seatbelt: dict | None = None,
 ) -> RunResult:
-    """Run ``code`` in a fresh, limited child process and collect its output."""
+    """Run ``code`` in a fresh, limited child process and collect its output.
+
+    ``seatbelt`` (macOS only) runs the child under :func:`seatbelt_profile`;
+    it takes ``{"readable": [...], "hidden": [...]}``.
+    """
     lim = {**DEFAULT_LIMITS, **(limits or {})}
     # The CPU limit backs up the wall-clock timeout for code that spins
     # without yielding; a second of slack lets the timeout fire first.
@@ -165,8 +220,16 @@ def run_code(
         }
 
         with open(out_path, "wb") as out, open(err_path, "wb") as err:
+            command = [python, "-I", "-c", prelude + "\n" + _RUN_MAIN]
+            if seatbelt is not None:
+                profile = seatbelt_profile(
+                    workdir,
+                    readable=list(seatbelt.get("readable") or []),
+                    hidden=list(seatbelt.get("hidden") or []),
+                )
+                command = [SANDBOX_EXEC, "-p", profile, *command]
             proc = subprocess.Popen(
-                [python, "-I", "-c", prelude + "\n" + _RUN_MAIN],
+                command,
                 cwd=workdir,
                 env=env,
                 stdin=subprocess.DEVNULL,

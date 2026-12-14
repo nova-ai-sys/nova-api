@@ -210,6 +210,17 @@ def cancel(action_id: str) -> dict:
     return _resolve(action_id, "cancelled", None)
 
 
+def register(name: str, fn: _Fn) -> None:
+    """Make ``fn`` what confirming a pending ``name`` action runs."""
+    _registry[name] = fn
+
+
+def defer(name: str, args: dict[str, Any]) -> str:
+    """Record a pending ``name`` action and return what the model is told."""
+    action = record(name, args)
+    return f"{_PENDING_REPLY}\n[action id: {action['id']}]"
+
+
 def gated(fn: _Fn) -> _Fn:
     """Wrap a service function so calling it records a pending action.
 
@@ -225,7 +236,6 @@ def gated(fn: _Fn) -> _Fn:
     async def wrapper(*args: Any, **kwargs: Any) -> str:
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        action = record(fn.__name__, dict(bound.arguments))
-        return f"{_PENDING_REPLY}\n[action id: {action['id']}]"
+        return defer(fn.__name__, dict(bound.arguments))
 
     return wrapper

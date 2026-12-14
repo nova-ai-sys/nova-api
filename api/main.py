@@ -109,9 +109,10 @@ async def lifespan(app: FastAPI):
 
     if get_mode() == "subprocess":
         logger.warning(
-            "execute_python runs on this machine, not in the sandbox: it can "
-            "reach your files and the network. Set CODE_EXEC_MODE=sandbox "
-            "(the docker compose default) to isolate it."
+            "execute_python runs on this machine, not in a sandbox: it can "
+            "reach your files and the network, so every run waits for your "
+            "confirmation. Set CODE_EXEC_MODE=sandbox (the docker compose "
+            "default) to isolate it."
         )
     logger.info("NOVA API started", workspace=str(workspace_root()), code_exec=get_mode())
     yield
