@@ -179,7 +179,12 @@ async def test_forgetting_an_unknown_chat_is_harmless(vault):
 
 
 def _contradiction(n: int = 1) -> str:
-    return json.dumps({"contradictions": [{"passage": n, "summary": "The office is at Oak Street or at Elm Road."}]})
+    return json.dumps({"contradictions": [{
+        "passage": n, "subject": "office", "attribute": "address",
+        "statement_value": "7 Elm Road", "passage_value": "12 Oak Street",
+        "same_time": True, "relation": "contradiction", "newer": "unknown",
+        "summary": "The office is at Oak Street or at Elm Road.",
+    }]})
 
 
 async def _two_addresses(vault, index):

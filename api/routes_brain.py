@@ -280,6 +280,17 @@ async def scan_reviews() -> dict[str, bool]:
     return {"started": review.start_scan()}
 
 
+@router.post("/reviews/recheck")
+async def recheck_reviews() -> dict[str, int]:
+    """Check the open items again under the current rules ("Check again").
+
+    Sets aside the ones that are not contradictions between two lasting
+    facts, settles the ones a newer fact replaces, and keeps the rest. Runs
+    only when the user asks.
+    """
+    return await review.recheck()
+
+
 @router.post("/reviews/{review_id}/resolve")
 async def resolve_review(review_id: str, request: ReviewResolve) -> dict[str, Any]:
     result = await review.resolve(review_id, request.comment)
