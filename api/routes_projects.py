@@ -15,7 +15,7 @@ import structlog
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
-from brain import documents, projects
+from brain import documents, drive, imports, projects
 from brain.projects import Project, ProjectNotFound
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -48,6 +48,22 @@ MAX_BULK_DELETE = 200
 
 class DocumentIds(BaseModel):
     ids: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(..., min_length=1, max_length=MAX_BULK_DELETE)
+
+
+#: Items one import may name; a folder among them counts once, whatever it holds.
+MAX_IMPORT_ITEMS = 200
+
+
+class ImportRequest(BaseModel):
+    provider: str = Field("google", pattern="^google$")
+    ids: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(..., min_length=1, max_length=MAX_IMPORT_ITEMS)
+    #: What the progress row is called ("Marketing"); the API names it when absent.
+    label: Optional[str] = Field(None, max_length=200)
+
+
+class SyncRequest(BaseModel):
+    #: Linked folders to sync; all of them when absent.
+    ids: Optional[list[Annotated[str, Field(min_length=1, max_length=200)]]] = Field(None, max_length=MAX_IMPORT_ITEMS)
 
 
 class RemoteDocument(BaseModel):
@@ -109,6 +125,7 @@ async def update_project(project_id: str, request: ProjectUpdate) -> dict[str, A
 async def delete_project(project_id: str, forget: bool = Query(False)) -> dict[str, bool]:
     await _project(project_id)
     await projects.delete_project(project_id, forget=forget)
+    await imports.forget_project(project_id)
     if forget:
         from brain.service import get_index
 
@@ -214,3 +231,101 @@ async def delete_document(project_id: str, document_id: str) -> dict[str, bool]:
     if not await documents.delete_document(project, document_id):
         raise HTTPException(status_code=404, detail="Document not found")
     return {"deleted": True}
+
+
+# ── Google Drive: browse, and import files and whole folders ──────
+
+
+@router.get("/connections/google/places")
+async def drive_places() -> dict[str, Any]:
+    """My Drive, Shared with me, Starred, Recent and each shared drive."""
+    try:
+        return {"places": await drive.places()}
+    except Exception as exc:
+        raise _remote_error(exc) from None
+
+
+@router.get("/connections/google/browse")
+async def drive_browse(
+    place: str = Query(drive.MY_DRIVE, max_length=220),
+    folder: Optional[str] = Query(None, max_length=200),
+    q: str = Query("", max_length=200),
+    page_token: Optional[str] = Query(None, max_length=2000),
+    with_path: bool = Query(False),
+) -> dict[str, Any]:
+    """One page of a place or of a folder in it, folders first; ``q`` searches by name."""
+    try:
+        return await drive.browse(place, folder or None, q, page_token or None, with_path)
+    except Exception as exc:
+        raise _remote_error(exc) from None
+
+
+def _job_or_404(project_id: str, job_id: str) -> imports.ImportJob:
+    job = imports.get_job(project_id, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Import not found")
+    return job
+
+
+async def _require_google() -> None:
+    try:
+        await drive.token()
+    except Exception as exc:
+        raise _remote_error(exc) from None
+
+
+@router.post("/projects/{project_id}/imports", status_code=202)
+async def start_import(project_id: str, request: ImportRequest) -> dict[str, Any]:
+    """Read the chosen Drive files, and everything in the chosen folders, in the background."""
+    project = await _project(project_id)
+    await _require_google()
+    try:
+        job = imports.start(project, request.ids, label=request.label or "")
+    except documents.UnsupportedDocument as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return job.view()
+
+
+@router.get("/projects/{project_id}/imports")
+async def list_imports(project_id: str) -> dict[str, Any]:
+    await _project(project_id)
+    return {"imports": [job.view() for job in imports.jobs_of(project_id)]}
+
+
+@router.get("/projects/{project_id}/imports/{job_id}")
+async def get_import(project_id: str, job_id: str) -> dict[str, Any]:
+    return _job_or_404(project_id, job_id).view()
+
+
+@router.post("/projects/{project_id}/imports/{job_id}/cancel")
+async def cancel_import(project_id: str, job_id: str) -> dict[str, Any]:
+    _job_or_404(project_id, job_id)
+    job = imports.cancel(project_id, job_id)
+    assert job is not None
+    return job.view()
+
+
+@router.get("/projects/{project_id}/linked-folders")
+async def linked_folders(project_id: str) -> dict[str, Any]:
+    await _project(project_id)
+    return {"folders": await imports.linked_folders(project_id)}
+
+
+@router.post("/projects/{project_id}/linked-folders/sync", status_code=202)
+async def sync_linked_folders(project_id: str, request: SyncRequest) -> dict[str, Any]:
+    """Import the linked folders again: what is new or changed in Drive since."""
+    project = await _project(project_id)
+    await _require_google()
+    job = await imports.sync_again(project, request.ids)
+    if job is None:
+        raise HTTPException(status_code=404, detail="No linked folder to sync")
+    return job.view()
+
+
+@router.delete("/projects/{project_id}/linked-folders/{folder_id}")
+async def unlink_folder(project_id: str, folder_id: str) -> dict[str, bool]:
+    """Stop syncing a folder; the documents it brought stay."""
+    await _project(project_id)
+    if not await imports.unlink_folder(project_id, folder_id):
+        raise HTTPException(status_code=404, detail="Folder not linked")
+    return {"unlinked": True}
