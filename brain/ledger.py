@@ -14,7 +14,9 @@ An entry is a plain dict:
 * ``status`` -- ``done``, ``failed``, ``pending``, ``running``, ``cancelled``
   or ``expired``;
 * ``result`` -- a short excerpt of what the tool returned;
-* ``action_id`` -- for confirmed actions, the id in the actions store.
+* ``action_id`` -- for confirmed actions, the id in the actions store;
+* ``link`` -- the web link of what the action made or changed, when its
+  result had one (read before the result is cut short).
 
 Entries are collected when a turn ends and *resolved* when the note is
 written: an action the user confirmed in between is recorded as done.
@@ -69,6 +71,18 @@ def _outcome(result: str, error: bool = False) -> str:
     return "done"
 
 
+#: A web link in a tool result: the Markdown link service tools write, or a
+#: provider's own field when a result is raw JSON.
+_MD_LINK = re.compile(r"\[[^\]\n]*\]\((https?://[^)\s]+)\)")
+_JSON_LINK = re.compile(r'"(?:htmlLink|webViewLink|webLink|webUrl|html_url)"\s*:\s*"(https?://[^"\s]+)"')
+
+
+def find_link(result: str) -> str:
+    """The first web link in a tool result, or ``""``."""
+    match = _MD_LINK.search(result or "") or _JSON_LINK.search(result or "")
+    return match.group(1) if match else ""
+
+
 def _entry(tool: str, args: Any, result: str, status: str, action_id: str | None = None) -> dict:
     return {
         "tool": tool or "unknown",
@@ -77,6 +91,7 @@ def _entry(tool: str, args: Any, result: str, status: str, action_id: str | None
         "status": status,
         "result": "" if status == "pending" else result[:_MAX_RESULT],
         "action_id": action_id,
+        "link": "" if status == "pending" else find_link(result),
     }
 
 
@@ -155,6 +170,7 @@ def resolve(entries: list[dict], session_id: str | None) -> list[dict]:
                 "status": action["status"],
                 "result": " ".join(str(action.get("result") or "").split())[:_MAX_RESULT],
                 "action_id": action["id"],
+                "link": find_link(str(action.get("result") or "")) or entry.get("link", ""),
             }
         out.append(entry)
     for action in stored:
@@ -234,6 +250,10 @@ _WORDS = {
         "running": "Started to {proposed} {what} after the user confirmed it",
         "on": "on {when}",
         "to": "to {target}",
+        "in": "in {service}",
+        "via": "via {service}",
+        "days": ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+        "months": ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"),
     },
     "es": {
         "verbs": {"send": "Envió", "create": "Creó", "update": "Actualizó", "delete": "Eliminó",
@@ -248,8 +268,99 @@ _WORDS = {
         "running": "Empezó a {proposed} {what} tras la confirmación del usuario",
         "on": "el {when}",
         "to": "a {target}",
+        "in": "en {service}",
+        "via": "por {service}",
+        "days": ("lun", "mar", "mié", "jue", "vie", "sáb", "dom"),
+        "months": ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"),
     },
 }
+
+#: The service an action happened in, named as the chat's tool activity
+#: names it (``nova-frontend/src/lib/toolActivity.ts``: ``PROVIDERS``,
+#: ``OBJECTS`` and the ``tool.svc.*`` strings). Keep the two in step.
+_PROVIDERS = {
+    "google": ("Google", {"event": "Google Calendar", "email": "Gmail", "file": "Google Drive",
+                          "document": "Google Docs", "spreadsheet": "Google Sheets",
+                          "rows": "Google Sheets"}),
+    "gmail": ("Gmail", {}),
+    "microsoft": ("Microsoft", {"event": "Outlook Calendar", "email": "Outlook", "file": "OneDrive",
+                                "document": "OneDrive", "spreadsheet": "OneDrive"}),
+    "outlook": ("Outlook", {"event": "Outlook Calendar"}),
+    "onedrive": ("OneDrive", {}),
+    "github": ("GitHub", {}),
+}
+_OBJECTS = {
+    **dict.fromkeys(("event", "events", "calendar", "meeting", "meetings"), "event"),
+    **dict.fromkeys(("email", "emails", "mail", "mails", "inbox"), "email"),
+    **dict.fromkeys(("file", "files", "drive", "folder", "folders"), "file"),
+    **dict.fromkeys(("document", "documents", "doc", "docs"), "document"),
+    **dict.fromkeys(("spreadsheet", "spreadsheets", "sheet", "sheets"), "spreadsheet"),
+    **dict.fromkeys(("rows", "row"), "rows"),
+}
+#: The one name that is translated in the app's Spanish strings.
+_SERVICE_ES = {"Outlook Calendar": "Calendario de Outlook"}
+_NOT_A_SERVICE = {"mcp", "tool", "tools", "nova", "agent", "the", "my", "all", "user", "unknown", "web"}
+
+
+def service_name(tool: str, lang: str = "en") -> str:
+    """``google_create_calendar_event`` -> ``Google Calendar``; ``""`` for NOVA's own tools."""
+    rest, external = tool, ""
+    parts = [p for p in tool.split("__") if p]
+    if len(parts) > 1:
+        # An MCP server's tool: ``server__tool``.
+        server = [w for w in re.split(r"[^a-z0-9]+", " ".join(parts[:-1]).lower())
+                  if w and w not in _NOT_A_SERVICE]
+        rest = parts[-1]
+        if len(server) == 1 and server[0] in _PROVIDERS:
+            rest = f"{server[0]}_{rest}"
+        elif server:
+            external = " ".join(w.capitalize() for w in server)
+    words = [w for w in re.split(r"[^a-z0-9]+", rest.lower()) if w]
+    if words and words[0] in _PROVIDERS:
+        base, by = _PROVIDERS[words[0]]
+        kinds = [_OBJECTS[w] for w in words if w in _OBJECTS]
+        name = (by.get(kinds[-1]) if kinds else None) or base
+        return _SERVICE_ES.get(name, name) if lang == "es" else name
+    return external
+
+
+def _user_tz():
+    """The user's time zone: the machine's, as the service tools use it."""
+    from nova_mcp.servers._common import user_timezone
+
+    return user_timezone()
+
+
+def _human_when(value: str, args: dict, words: dict) -> str:
+    """``2026-12-17T21:45`` -> ``Thu 17 Dec 2026, 21:45`` in the user's zone.
+
+    A time without an offset is taken as the user's local time (or the zone
+    the call named), which is how the model writes them. Anything that is not
+    a date is kept as written.
+    """
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+
+    text = value.strip()
+    zone = _user_tz()
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            moment, with_time = datetime.combine(date.fromisoformat(text), datetime.min.time()), False
+        else:
+            moment = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", text.replace("Z", "+00:00")))
+            with_time = True
+            if moment.tzinfo is None:
+                named = str(args.get("timezone") or args.get("time_zone") or args.get("timeZone") or "")
+                try:
+                    moment = moment.replace(tzinfo=ZoneInfo(named) if named else zone)
+                except Exception:  # noqa: BLE001 - an unknown zone name
+                    moment = moment.replace(tzinfo=zone)
+            moment = moment.astimezone(zone)
+    except (ValueError, TypeError):
+        return text
+    day = f"{words['days'][moment.weekday()]} {moment.day} {words['months'][moment.month - 1]} {moment.year}"
+    return f"{day}, {moment:%H:%M}" if with_time else day
+
 
 _SPANISH = re.compile(
     r"(?i)\b(que|qué|de|el|la|los|las|por|para|con|una?|mi|mis|hoy|mañana|está|cómo|"
@@ -280,16 +391,34 @@ def _first(args: dict, keys: tuple[str, ...]) -> str:
 
 
 def describe(entry: dict, lang: str = "en") -> str:
-    """One past-tense line for an action entry."""
+    """One past-tense line for an action entry, as a person would write it.
+
+    ``Created «Cine» in Google Calendar on Thu 17 Dec 2026, 21:45``: the
+    service instead of the tool's id, the date in the user's language and
+    time zone, and the title as a link when the result had one.
+    """
     words = _WORDS.get(lang, _WORDS["en"])
     match = _VERB.search(entry["tool"])
     verb = match.group(1) if match else ""
     label = _first(entry["args"], _LABEL_KEYS)
-    what = f"«{label}»" if label else ""
-    what = f"{what} ({entry['tool']})".strip()
+    link = entry.get("link") or find_link(entry.get("result") or "")
+    if label and link:
+        what = "[" + label.replace("[", "(").replace("]", ")") + "](" + link.replace(")", "%29") + ")"
+    elif label:
+        what = f"«{label}»"
+    else:
+        what = ""
+    service = service_name(entry["tool"], lang)
+    if service:
+        what = f"{what} " + words["via" if verb == "send" else "in"].format(service=service)
+    elif not what:
+        what = entry["tool"]
+    if link and not label:
+        what += f" ({link})"
+    what = what.strip()
     when = _first(entry["args"], _WHEN_KEYS)
     if when:
-        what += " " + words["on"].format(when=when)
+        what += " " + words["on"].format(when=_human_when(when, entry["args"], words))
     target = _first(entry["args"], _TARGET_KEYS)
     if target and verb == "send":
         what += " " + words["to"].format(target=target)

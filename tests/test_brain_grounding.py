@@ -89,14 +89,22 @@ def _assert_honest(body: str) -> None:
 
 async def test_an_executed_action_is_recorded_as_done(vault, no_checks):
     messages, action_id = _turn("s-done")
-    actions._resolve(action_id, "done", "Event created: Cine: Avengers")
+    actions._resolve(
+        action_id, "done",
+        "Event 'Cine: Avengers' created. Show the user the Markdown link "
+        "[Cine: Avengers](https://calendar.example/event?eid=abc) so they can open it.",
+    )
     llm = FakeLLM(CARELESS)
     note = await writer.remember_conversation(
         "s-done", CHAT, llm=llm, ledger=ledger.from_messages(messages)
     )
     assert "DONE" in llm.prompts[0] and "google_create_calendar_event" in llm.prompts[0]
     assert "## Actions" in note.body
-    assert "- Creó «Cine: Avengers» (google_create_calendar_event) el 2026-12-17T21:45" in note.body
+    assert (
+        "- Creó [Cine: Avengers](https://calendar.example/event?eid=abc) en Google Calendar "
+        "el jue 17 dic 2026, 21:45"
+    ) in note.body
+    assert "google_create_calendar_event" not in note.body
     _assert_honest(note.body)
 
 
@@ -201,7 +209,54 @@ async def test_english_chats_get_english_action_lines():
              "kind": "action", "status": "done", "result": "", "action_id": None}
     lang = ledger.language([{"role": "user", "content": "Please send the email to Ana with the notes"}])
     assert lang == "en"
-    assert ledger.describe(entry, lang) == "Sent «Hi» (google_send_email) to ana@example.com"
+    assert ledger.describe(entry, lang) == "Sent «Hi» via Gmail to ana@example.com"
+
+
+@pytest.mark.parametrize(
+    ("tool", "lang", "service"),
+    [
+        ("google_create_calendar_event", "en", "Google Calendar"),
+        ("google_send_email", "es", "Gmail"),
+        ("google_create_document", "en", "Google Docs"),
+        ("google_append_rows", "en", "Google Sheets"),
+        ("microsoft_create_calendar_event", "en", "Outlook Calendar"),
+        ("microsoft_create_calendar_event", "es", "Calendario de Outlook"),
+        ("microsoft_send_email", "en", "Outlook"),
+        ("github_create_issue", "en", "GitHub"),
+        ("mcp__notion__create_page", "en", "Notion"),
+        ("create_automation", "en", ""),
+    ],
+)
+async def test_actions_name_the_service_as_the_app_does(tool, lang, service):
+    assert ledger.service_name(tool, lang) == service
+
+
+async def test_action_dates_are_human_and_in_the_users_time_zone(monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setattr(ledger, "_user_tz", lambda: ZoneInfo("Europe/Madrid"))
+    entry = {"tool": "google_create_calendar_event", "kind": "action", "status": "done",
+             "args": {"summary": "Cine", "start": "2026-12-17T20:45:00Z"}, "result": "", "action_id": None}
+    assert ledger.describe(entry, "en") == "Created «Cine» in Google Calendar on Thu 17 Dec 2026, 21:45"
+    assert ledger.describe(entry, "es") == "Creó «Cine» en Google Calendar el jue 17 dic 2026, 21:45"
+    # A time without an offset is the user's own local time; a bare date stays a date.
+    entry["args"]["start"] = "2026-12-17T21:45"
+    assert ledger.describe(entry, "es").endswith("el jue 17 dic 2026, 21:45")
+    entry["args"]["start"] = {"date": "2026-12-17"}
+    assert ledger.describe(entry, "en").endswith("on Thu 17 Dec 2026")
+    entry["args"]["start"] = "next Thursday"
+    assert ledger.describe(entry, "en").endswith("on next Thursday")
+
+
+async def test_an_action_links_what_it_made():
+    result = '{"id": "1", "webViewLink": "https://docs.example/d/1"}'
+    entries = ledger.from_messages([
+        AIMessage(content="", tool_calls=[{"id": "c9", "name": "google_create_document",
+                                           "args": {"title": "Notas"}}]),
+        ToolMessage(content=result, name="google_create_document", tool_call_id="c9"),
+    ])
+    assert entries[0]["link"] == "https://docs.example/d/1"
+    assert ledger.describe(entries[0], "es") == "Creó [Notas](https://docs.example/d/1) en Google Docs"
 
 
 async def test_lasting_facts_are_checked_not_the_conversation_log(vault, no_checks):
