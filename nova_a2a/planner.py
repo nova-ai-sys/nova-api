@@ -18,6 +18,7 @@ import re
 from typing import Callable, Dict, Iterable, List, Sequence
 
 import structlog
+from langchain_core.exceptions import OutputParserException
 
 from nova_a2a.agents import AgentSpec
 from nova_a2a.models import Plan, Task, TaskSpec, TaskState
@@ -200,6 +201,26 @@ def worth_planning(request: str) -> bool:
     return bool(_MULTI_INTENT.search(text))
 
 
+async def _ask_for_plan(llm, prompt: str) -> Plan | None:
+    """The model's plan for ``prompt``, as structured output.
+
+    A thinking model can put its reasoning in front of the JSON (a lone
+    ``</think>``, see ``agent.messages``), which the structured-output parser
+    rejects. The parser's error carries the raw reply: the JSON after the
+    reasoning is read from there before giving up.
+    """
+    try:
+        return await llm.with_structured_output(Plan).ainvoke(prompt)
+    except OutputParserException as exc:
+        from agent.messages import split_reasoning
+
+        reasoning, answer = split_reasoning(str(exc.llm_output or ""))
+        start, end = answer.find("{"), answer.rfind("}")
+        if not reasoning or start == -1 or end <= start:
+            raise
+        return Plan.model_validate_json(answer[start : end + 1])
+
+
 async def build_plan(
     request: str,
     agents: Sequence[AgentSpec],
@@ -250,8 +271,7 @@ async def build_plan(
     )
 
     try:
-        planner = llm.with_structured_output(Plan)
-        plan = await planner.ainvoke(prompt)
+        plan = await _ask_for_plan(llm, prompt)
     except Exception as exc:
         # Structured output is the fragile step on a small local model. Falling
         # back to the single-agent graph keeps NOVA working exactly as before
@@ -331,8 +351,7 @@ async def repair_plan(
     )
 
     try:
-        planner = llm.with_structured_output(Plan)
-        plan = await planner.ainvoke(prompt)
+        plan = await _ask_for_plan(llm, prompt)
     except Exception as exc:
         logger.warning("replanning failed, keeping the original failures", error=str(exc))
         return []

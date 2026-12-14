@@ -221,7 +221,7 @@ async def check_note(path: str, llm: Any = None) -> int:
 
     from langchain_core.messages import HumanMessage
 
-    from agent.messages import content_to_text
+    from agent.messages import answer_text
 
     index = get_index()
     opened = 0
@@ -240,7 +240,7 @@ async def check_note(path: str, llm: Any = None) -> int:
             response = await llm.ainvoke(
                 [HumanMessage(content=PROMPT.format(statement=statement, passages=passages))]
             )
-            found = _parse(content_to_text(response.content))
+            found = _parse(answer_text(response.content))
         except Exception:
             logger.warning("contradiction check failed", path=path, exc_info=True)
             continue

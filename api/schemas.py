@@ -82,6 +82,10 @@ class ChatMessage(BaseModel):
     #: The model that wrote this reply, and why it was chosen when routing is on.
     model: Optional[str] = None
     route_reason: Optional[str] = None
+    #: What the model reasoned before answering, kept out of ``content``, and
+    #: for how many seconds, when it was timed.
+    reasoning: Optional[str] = None
+    reasoning_seconds: Optional[float] = None
 
 
 class ChatResponse(BaseModel):

@@ -13,6 +13,8 @@ Supports four providers, selected via ``NOVA_PROVIDER``:
 import json
 import logging
 import os
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -252,11 +254,17 @@ _load_persisted_settings()
 
 llm: Any | None = None
 
+#: Ollama clients for the models a routed turn asked for (or the main model,
+#: once its traits call for another ``think``), by name. Building one contacts
+#: nothing; Ollama loads the model on the first request.
+_routed_llms: dict[str, Any] = {}
 
-def _build_ollama_kwargs() -> dict:
+
+def _build_ollama_kwargs(name: str | None = None) -> dict:
     """Build kwargs dict for ChatOllama, including optional parameters."""
+    name = name or MODEL_NAME
     kwargs: dict = {
-        "model": MODEL_NAME,
+        "model": name,
         "temperature": TEMPERATURE,
         "base_url": OLLAMA_BASE_URL,
         "keep_alive": KEEP_ALIVE,
@@ -264,9 +272,97 @@ def _build_ollama_kwargs() -> dict:
         "async_client_kwargs": {"timeout": httpx.Timeout(LLM_TIMEOUT)},
         "num_ctx": NUM_CTX,
     }
-    if REASONING is not None:
-        kwargs["reasoning"] = REASONING
+    reasoning = reasoning_for(name)
+    if reasoning is not None:
+        kwargs["reasoning"] = reasoning
     return kwargs
+
+
+# ── What a local model can do (thinking), from Ollama's /api/show ────
+#
+# ``/api/show`` reads the model's manifest; it never loads the model.
+
+
+@dataclass(frozen=True)
+class ModelTraits:
+    """What NOVA needs to know about a local model to read its replies."""
+
+    #: Ollama lists ``thinking`` among the model's capabilities.
+    thinking: bool = False
+    #: Its chat template opens ``<think>`` for the model, unconditionally: it
+    #: reasons whatever ``think`` says, and with ``think: false`` the reasoning
+    #: lands in the reply text closed by a lone ``</think>`` (qwen3:4b).
+    forces_thinking: bool = False
+
+
+_model_traits: dict[str, ModelTraits] = {}
+
+# The generation prompt ends with an open <think>, possibly followed by the
+# closing of template blocks ({{ end }}, {%- endif %}) and whitespace.
+_FORCED_THINK = re.compile(r"<think>\s*(?:(?:\{\{-?\s*end\s*-?\}\}|\{%-?\s*end\w*\s*-?%\})\s*)*$")
+
+
+def _traits_from_show(data: dict) -> ModelTraits:
+    capabilities = data.get("capabilities") or []
+    thinking = "thinking" in capabilities
+    template = str(data.get("template") or "")
+    return ModelTraits(thinking=thinking, forces_thinking=thinking and bool(_FORCED_THINK.search(template)))
+
+
+async def _fetch_model_traits(name: str) -> ModelTraits | None:
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(f"{OLLAMA_BASE_URL}/api/show", json={"model": name}, timeout=3)
+            resp.raise_for_status()
+            return _traits_from_show(resp.json())
+    except Exception as exc:
+        logger.warning("Cannot read the capabilities of %s: %s", name, exc)
+        return None
+
+
+def model_traits(name: str) -> ModelTraits | None:
+    """What is known about ``name``; ``None`` until :func:`learn_model_traits` ran."""
+    return _model_traits.get(name)
+
+
+async def learn_model_traits(*names: str) -> None:
+    """Ask Ollama once per model name what it can do; cached for the process.
+
+    Cheap (no model is loaded) and silent on failure: a model whose traits are
+    unknown keeps the configured reasoning setting, and its replies are still
+    split as text.
+    """
+    if PROVIDER != "ollama":
+        return
+    for name in dict.fromkeys(n for n in names if n):
+        if name in _model_traits:
+            continue
+        traits = await _fetch_model_traits(name)
+        if traits is not None:
+            _model_traits[name] = traits
+
+
+def reasoning_for(name: str) -> bool | None:
+    """The ``reasoning`` (Ollama ``think``) to send with a request to ``name``.
+
+    - traits unknown: the configured :data:`REASONING`, as before;
+    - no thinking capability: never set -- Ollama rejects ``think: true``
+      for such a model, and ``false`` changes nothing;
+    - a template that forces thinking: ``True`` -- the model reasons whatever
+      it is told, and only ``think: true`` makes Ollama hand the reasoning over
+      separately instead of inside the reply;
+    - otherwise :data:`REASONING`, with "unset" meaning ``True``: Ollama's
+      default for a thinking model is to think, and asking for it explicitly
+      is what keeps the reasoning out of the reply text.
+    """
+    traits = _model_traits.get(name)
+    if traits is None:
+        return REASONING
+    if not traits.thinking:
+        return None
+    if traits.forces_thinking or REASONING is None:
+        return True
+    return REASONING
 
 
 # Cloud models answer in one piece unless asked to stream, even though the chat
@@ -342,14 +438,15 @@ if llm is not None:
     logger.info("LLM initialised – provider=%s model=%s", PROVIDER, MODEL_NAME)
 
 
-#: Ollama clients for the models a routed turn asked for, by name. Building one
-#: contacts nothing; Ollama loads the model on the first request.
-_routed_llms: dict[str, Any] = {}
 
 
 def _build_ollama_model(name: str) -> Any:
     """A client for ``name`` with the same options as the main one."""
-    return ChatOllama(**{**_build_ollama_kwargs(), "model": name})
+    return ChatOllama(**_build_ollama_kwargs(name))
+
+
+def _client_reasoning(client: Any) -> bool | None:
+    return getattr(client, "reasoning", REASONING)
 
 
 def routing_active() -> bool:
@@ -384,8 +481,17 @@ def get_llm() -> Any | None:
     a global change, so two chats running at once each keep their own model.
     """
     name = active_model_name()
-    if name == MODEL_NAME or llm is None:
+    if llm is None:
         return llm
+    # Once Ollama has said what the model can do, its client must ask for the
+    # matching ``think`` (see ``reasoning_for``); until then the main client is
+    # used as it was built.
+    known = PROVIDER == "ollama" and name in _model_traits
+    if name == MODEL_NAME and (not known or _client_reasoning(llm) == reasoning_for(name)):
+        return llm
+    cached = _routed_llms.get(name)
+    if cached is not None and known and _client_reasoning(cached) != reasoning_for(name):
+        _routed_llms.pop(name)
     if name not in _routed_llms:
         try:
             _routed_llms[name] = _build_ollama_model(name)
@@ -523,6 +629,8 @@ def reinitialize_llm(
     # Commit: build succeeded — persist changed keys to data/settings.json.
     llm = candidate
     _routed_llms.clear()  # their options (URL, temperature) may have changed
+    if ollama_base_url is not None:
+        _model_traits.clear()  # another Ollama may hold other models under the same names
     updates: dict = {}
     if routing_enabled is not None:
         ROUTING_ENABLED = updates["routing_enabled"] = bool(routing_enabled)

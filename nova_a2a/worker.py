@@ -33,6 +33,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from agent.state import NOVAState
+from agent.messages import answer_text, separate_reasoning
 from nova_a2a._content import content_to_text
 from nova_a2a._tokens import collect_usage
 from nova_a2a.agents import AgentSpec
@@ -177,6 +178,8 @@ def _build_graph(spec: AgentSpec, tools: Sequence[BaseTool]):
         model = llm.bind_tools(list(tools)) if tools else llm
         system = SystemMessage(content=_build_system_prompt(spec))
         response = await model.ainvoke([system] + list(state.get("messages", [])))
+        if isinstance(response, AIMessage):
+            separate_reasoning(response)
         return {"messages": [response]}
 
     def route(state: NOVAState) -> str:
@@ -388,7 +391,7 @@ def _salvage(messages: Sequence[object], exclude: str = "") -> str:
             text = content_to_text(message.content).strip()
             name = getattr(message, "name", "") or "tool"
         elif isinstance(message, AIMessage):
-            text = content_to_text(message.content).strip()
+            text = answer_text(message.content).strip()
             name = ""
         else:
             continue
@@ -438,7 +441,7 @@ async def _conclude_from_context(
     except Exception as exc:
         logger.warning("could not conclude after budget exhaustion", error=str(exc))
         return ""
-    return content_to_text(getattr(response, "content", "")).strip()
+    return answer_text(getattr(response, "content", "")).strip()
 
 
 async def _run_remote_task(
@@ -588,7 +591,7 @@ async def run_task(
     answer = ""
     for message in reversed(messages):
         if isinstance(message, AIMessage) and message.content:
-            text = content_to_text(message.content).strip()
+            text = answer_text(message.content).strip()
             if text:
                 answer = text
                 break

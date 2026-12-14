@@ -43,3 +43,15 @@ def isolate_data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(llm, "ROUTING_ENABLED", False)
     monkeypatch.setattr(llm, "LIGHT_MODEL", "")
     monkeypatch.setattr(llm, "HEAVY_MODEL", "")
+
+
+@pytest.fixture(autouse=True)
+def no_ollama_show(monkeypatch):
+    """No test asks the real Ollama what a model can do; a test that cares sets traits."""
+    from agent import llm
+
+    async def unknown(name):
+        return None
+
+    monkeypatch.setattr(llm, "_fetch_model_traits", unknown)
+    monkeypatch.setattr(llm, "_model_traits", {})

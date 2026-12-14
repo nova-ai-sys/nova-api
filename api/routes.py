@@ -18,7 +18,15 @@ from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from agent import actions, routing
-from agent.messages import content_to_text, last_ai_text
+from agent.messages import (
+    REASONING_KEY,
+    THINK_CLOSE,
+    THINK_OPEN,
+    answer_text,
+    content_to_text,
+    last_ai_text,
+    message_reasoning,
+)
 from agent.orchestrator import get_orchestrator_graph
 from agent.llm import get_settings, list_ollama_models, reinitialize_llm
 from api.github_roadmap import RoadmapError, fetch_roadmap, get_roadmap_config
@@ -128,6 +136,22 @@ async def _route_turn(message: str, history: list) -> routing.TurnRoute | None:
     return turn
 
 
+async def _learn_models(route: routing.TurnRoute | None) -> None:
+    """Find out, once per model, whether the models this turn may use think.
+
+    ``/api/show`` loads nothing. Done before the turn so ``get_llm`` asks a
+    thinking model for the right ``think`` and the stream knows whether the
+    start of a reply may be reasoning (see ``_TokenStreamHandler``).
+    """
+    from agent import llm as llm_mod
+
+    names = [route.model, route.heavy_model] if route is not None else [llm_mod.active_model_name()]
+    try:
+        await llm_mod.learn_model_traits(*names)
+    except Exception:
+        logger.warning("could not read the models' capabilities", exc_info=True)
+
+
 def _heavy_route(reason: str) -> routing.TurnRoute | None:
     """The heavy model, recorded with ``reason`` (routines, A2A); ``None`` if routing is off."""
     from agent import llm as llm_mod
@@ -138,7 +162,19 @@ def _heavy_route(reason: str) -> routing.TurnRoute | None:
     return routing.TurnRoute("heavy", reason, heavy, heavy)
 
 
-def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None:
+def _last_reasoning(messages: list) -> str:
+    """The reasoning behind the last reply with text in ``messages``."""
+    for msg in reversed(messages):
+        if isinstance(msg, HumanMessage):
+            return ""
+        if isinstance(msg, AIMessage) and answer_text(msg.content):
+            return message_reasoning(msg)
+    return ""
+
+
+def _stamp_last_ai_message(
+    state: Dict[str, Any], elapsed: float | None, reasoning_seconds: float | None = None
+) -> None:
     """Attach this turn's stats and orchestration run to its final message.
 
     The state only remembers the *latest* turn's ``token_usage``, ``plan`` and
@@ -158,6 +194,8 @@ def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None
                 stats["token_usage"] = state["token_usage"]
             if elapsed is not None:
                 stats["elapsed_seconds"] = elapsed
+            if reasoning_seconds is not None and message_reasoning(msg):
+                stats["reasoning_seconds"] = reasoning_seconds
             stats.update(_answered_by())
             if stats:
                 msg.additional_kwargs[_STATS_KEY] = stats
@@ -192,6 +230,9 @@ def _serialize_message(msg) -> dict | None:
         note = (msg.additional_kwargs or {}).get(_NOTE_KEY)
         if note:
             data["note"] = note
+        reasoning = (msg.additional_kwargs or {}).get(REASONING_KEY)
+        if reasoning:
+            data["reasoning"] = reasoning
         return data
     if isinstance(msg, ToolMessage):
         return {
@@ -220,6 +261,8 @@ def _deserialize_message(data: dict):
             msg.additional_kwargs[_RUN_KEY] = data["run"]
         if data.get("note"):
             msg.additional_kwargs[_NOTE_KEY] = data["note"]
+        if data.get("reasoning"):
+            msg.additional_kwargs[REASONING_KEY] = data["reasoning"]
         return msg
     if t == "tool":
         return ToolMessage(
@@ -567,7 +610,7 @@ def _extract_response(state: Dict[str, Any]) -> ChatResponse:
                 ToolInfo(name=msg.name or "unknown", result=_content_to_text(msg.content)[:200])
             )
         if isinstance(msg, AIMessage):
-            text = _content_to_text(msg.content)
+            text = answer_text(msg.content)
             if text:
                 response_text = text
 
@@ -591,7 +634,9 @@ async def chat(request: ChatRequest) -> ChatResponse:
         session = _get_session(request.session_id)
         _refuse_if_generating(session)
         state = dict(session)
-        routing.current_route.set(await _route_turn(request.message, state.get("messages", [])))
+        route = await _route_turn(request.message, state.get("messages", []))
+        routing.current_route.set(route)
+        await _learn_models(route)
         started = time.monotonic()
         updated_state = await get_orchestrator_graph().ainvoke(
             {
@@ -657,6 +702,7 @@ async def run_turn_for_a2a(session_id: str, message: str) -> str:
     actions.current_session.set(session_id)
     actions.current_origin.set("a2a")
     routing.current_route.set(_heavy_route("a2a"))
+    await _learn_models(routing.current_route.get())
     state = dict(_get_session(session_id))
     started = time.monotonic()
     updated_state = await get_orchestrator_graph().ainvoke(
@@ -670,12 +716,7 @@ async def run_turn_for_a2a(session_id: str, message: str) -> str:
     _sessions[session_id] = updated_state
     _persist_session(session_id, updated_state)
 
-    for msg in reversed(updated_state.get("messages", [])):
-        if isinstance(msg, AIMessage):
-            text = _content_to_text(msg.content)
-            if text:
-                return text
-    return "FAILED: NOVA produced no answer."
+    return last_ai_text(updated_state.get("messages", [])) or "FAILED: NOVA produced no answer."
 
 
 @router.get("/chat/history", response_model=SessionListResponse)
@@ -715,7 +756,9 @@ async def get_history(session_id: str) -> HistoryResponse:
         if isinstance(msg, HumanMessage):
             messages.append(ChatMessage(role="user", content=_content_to_text(msg.content)))
         elif isinstance(msg, AIMessage):
-            content = _content_to_text(msg.content)
+            # Split here too: a session saved before reasoning was taken out
+            # of replies still has it in the text.
+            content = answer_text(msg.content)
             if not content:
                 # Pure tool-call / reasoning turn: nothing for the user to read.
                 continue
@@ -734,6 +777,8 @@ async def get_history(session_id: str) -> HistoryResponse:
                 note=(msg.additional_kwargs or {}).get(_NOTE_KEY),
                 model=stats.get("model"),
                 route_reason=stats.get("route_reason"),
+                reasoning=message_reasoning(msg) or None,
+                reasoning_seconds=stats.get("reasoning_seconds"),
             ))
             pending_tools = []
         elif isinstance(msg, ToolMessage):
@@ -803,6 +848,34 @@ def _block_text(token: Any) -> str:
     )
 
 
+def _held_back(text: str, tag: str) -> int:
+    """Length of the longest end of ``text`` that could be the start of ``tag``."""
+    for size in range(min(len(text), len(tag) - 1), 0, -1):
+        if tag.startswith(text[-size:]):
+            return size
+    return 0
+
+
+class _StreamedCall:
+    """What one model call streamed so far, split into reasoning and answer.
+
+    ``state`` moves ``start`` → ``reasoning`` → ``answer`` (or straight to
+    ``answer``). ``maybe`` is set for a model that may be reasoning in plain
+    text (case c in ``agent.messages``): its text counts as reasoning until a
+    ``</think>`` arrives, and if none ever does it was the answer after all.
+    """
+
+    def __init__(self, maybe: bool = False) -> None:
+        self.maybe = maybe
+        self.state = "start"
+        self.pending = ""
+        self.reasoning = ""
+        self.answer = ""
+        #: The reasoning came only from the text, unannounced (no ``<think>``).
+        self.unannounced = False
+        self.closed = False
+
+
 class _TokenStreamHandler(AsyncCallbackHandler):
     """LangChain callback that pushes each LLM token into an asyncio.Queue.
 
@@ -811,25 +884,150 @@ class _TokenStreamHandler(AsyncCallbackHandler):
     graph node uses ``ainvoke``.  This handler intercepts those calls and
     feeds them into the SSE buffer so the frontend receives tokens in
     real-time.
+
+    Reasoning never travels as a ``token``. It is sent as ``reasoning`` events:
+    the separate ``reasoning_content`` of a chunk, text inside ``<think>``, and
+    -- for a model whose template forces thinking and that was not asked to
+    think (``think`` not true) -- all text until ``</think>``. A model that can
+    think but was asked not to and whose template honours it is taken to be
+    answering from its first character; if a ``</think>`` still turns up
+    later, everything before it moves to the reasoning and a ``reset`` event
+    tells the client the corrected answer and reasoning.
     """
 
     def __init__(self, buffer: asyncio.Queue) -> None:
         self.buffer = buffer
         # Kept so a cancelled generation can still be persisted as a partial
         # assistant message instead of vanishing from the history.
-        self.tokens: list[str] = []
+        self._calls: dict[Any, _StreamedCall] = {}
+        self._reasoning_started: float | None = None
+        self._reasoning_ended: float | None = None
+
+    # ── Which calls may be reasoning in plain text ──
+
+    async def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id: Any = None, **kwargs: Any) -> None:
+        from agent.llm import model_traits
+
+        params = kwargs.get("invocation_params") or {}
+        traits = model_traits(str(params.get("model") or ""))
+        maybe = bool(traits and traits.forces_thinking and params.get("reasoning") is not True)
+        self._calls[run_id] = _StreamedCall(maybe=maybe)
+
+    async def on_llm_end(self, response: Any, *, run_id: Any = None, **kwargs: Any) -> None:
+        call = self._calls.get(run_id)
+        if call is not None:
+            await self._close(call)
+
+    # ── Tokens ──
 
     async def on_llm_new_token(self, token: Any, **kwargs: Any) -> None:
+        call = self._calls.setdefault(kwargs.get("run_id"), _StreamedCall())
+        chunk = kwargs.get("chunk")
+        message = getattr(chunk, "message", None)
+        separate = ((getattr(message, "additional_kwargs", None) or {}).get("reasoning_content")) or ""
+        if separate:
+            await self._reason(call, separate)
         # Gemini sends a token as a list of content blocks, not a string.
         token = token if isinstance(token, str) else _block_text(token)
         if token:
-            self.tokens.append(token)
-            await self.buffer.put({"type": "token", "content": token})
+            await self._feed(call, token)
+
+    async def _feed(self, call: _StreamedCall, token: str) -> None:
+        text = call.pending + token
+        call.pending = ""
+        while text:
+            if call.state == "start":
+                head = text.lstrip()
+                if not head or (len(head) < len(THINK_OPEN) and THINK_OPEN.startswith(head)):
+                    call.pending = text  # could still become <think>
+                    return
+                if head.startswith(THINK_OPEN):
+                    call.state, text = "reasoning", head[len(THINK_OPEN):]
+                elif call.maybe:
+                    call.state, call.unannounced = "reasoning", True
+                else:
+                    call.state = "answer"
+                continue
+            close = text.find(THINK_CLOSE)
+            if call.state == "reasoning":
+                if close == -1:
+                    keep = _held_back(text, THINK_CLOSE)
+                    await self._reason(call, text[: len(text) - keep])
+                    call.pending = text[len(text) - keep:]
+                    return
+                await self._reason(call, text[:close])
+                call.state, call.unannounced = "answer", False
+                text = text[close + len(THINK_CLOSE):]
+                continue
+            # answer
+            if close != -1:
+                # A leaked closing tag after text already shown as the answer:
+                # that text was reasoning.
+                call.reasoning += call.answer + text[:close]
+                call.answer = ""
+                await self.buffer.put({"type": "reset", "content": "", "reasoning": self.reasoning_text})
+                text = text[close + len(THINK_CLOSE):]
+                continue
+            keep = _held_back(text, THINK_CLOSE)
+            await self._answer(call, text[: len(text) - keep])
+            call.pending = text[len(text) - keep:]
+            return
+
+    async def _reason(self, call: _StreamedCall, text: str) -> None:
+        if not text:
+            return
+        now = time.monotonic()
+        if self._reasoning_started is None:
+            self._reasoning_started = now
+        self._reasoning_ended = now
+        call.reasoning += text
+        await self.buffer.put({"type": "reasoning", "content": text})
+
+    async def _answer(self, call: _StreamedCall, text: str) -> None:
+        if not call.answer:
+            text = text.lstrip()  # the blank line after </think>
+        if text:
+            call.answer += text
+            await self.buffer.put({"type": "token", "content": text})
+
+    async def _close(self, call: _StreamedCall) -> None:
+        """The call ended: settle whatever was still undecided."""
+        if call.closed:
+            return
+        call.closed = True
+        pending, call.pending = call.pending, ""
+        if call.state == "reasoning" and call.unannounced:
+            # No </think> ever came: what looked like reasoning was the answer.
+            text = (call.reasoning + pending).strip()
+            call.reasoning, call.answer = "", text
+            await self.buffer.put({"type": "reset", "content": text, "reasoning": self.reasoning_text})
+        elif call.state == "reasoning":
+            await self._reason(call, pending)  # a <think> that never closed
+        elif pending.strip():
+            await self._answer(call, pending)
+
+    async def settle(self) -> None:
+        """Settle every call (a cancelled turn never sees ``on_llm_end``)."""
+        for call in list(self._calls.values()):
+            await self._close(call)
 
     @property
     def partial_text(self) -> str:
-        """Everything streamed so far this turn."""
-        return "".join(self.tokens)
+        """The answer streamed so far this turn."""
+        return "".join(call.answer for call in self._calls.values())
+
+    @property
+    def reasoning_text(self) -> str:
+        """The reasoning streamed so far this turn."""
+        return "\n\n".join(c.reasoning.strip() for c in self._calls.values() if c.reasoning.strip())
+
+    @property
+    def reasoning_seconds(self) -> float | None:
+        """How long the model reasoned, when it did."""
+        if self._reasoning_started is None or not self.reasoning_text:
+            return None
+        end = self._reasoning_ended or self._reasoning_started
+        return round(max(end - self._reasoning_started, 0.0), 1)
 
 
 async def _run_langgraph_task(
@@ -919,13 +1117,18 @@ async def _run_langgraph_task(
         # whatever was generated and close the SSE stream cleanly.
         logger.info("generation cancelled by user for session %s", session_id)
         cancelled = True
+        await token_handler.settle()
         partial = token_handler.partial_text
         if partial:
             # Keep the text the user already saw as a real message, so a
             # reload of the chat shows the same thing the screen did.
             target = final_state if final_state is not None else input_state
+            reasoning = token_handler.reasoning_text
             target["messages"] = list(target.get("messages", [])) + [
-                AIMessage(content=partial)
+                AIMessage(
+                    content=partial,
+                    additional_kwargs={REASONING_KEY: reasoning} if reasoning else {},
+                )
             ]
             final_state = target
         await buffer.put({"type": "cancelled"})
@@ -950,7 +1153,7 @@ async def _run_langgraph_task(
 
         # Always persist final state (in-memory + disk)
         if final_state:
-            _stamp_last_ai_message(final_state, elapsed)
+            _stamp_last_ai_message(final_state, elapsed, token_handler.reasoning_seconds)
             _sessions[session_id] = {
                 **final_state,
                 "active_task": None,
@@ -979,16 +1182,21 @@ async def _run_langgraph_task(
         # previous turn's answer, which the UI would then show as the reply to
         # the message that was just cancelled.
         response_text = ""
+        reasoning_text = ""
         if cancelled:
             response_text = token_handler.partial_text
+            reasoning_text = token_handler.reasoning_text
         elif final_state:
             response_text = last_ai_text(final_state.get("messages", []))
+            reasoning_text = _last_reasoning(final_state.get("messages", [])) or token_handler.reasoning_text
 
         await buffer.put(
             {
                 "type": "done",
                 "cancelled": cancelled,
                 "response": response_text,
+                "reasoning": reasoning_text,
+                "reasoning_seconds": token_handler.reasoning_seconds if reasoning_text else None,
                 "tools_used": tools_used,
                 "token_usage": (final_state or {}).get("token_usage"),
                 "total_tokens": (final_state or {}).get("total_tokens", 0),
@@ -1027,6 +1235,7 @@ async def chat_stream(request: ChatRequest):
     input_state["plan"] = session.get("plan", [])
     input_state["results"] = session.get("results", [])
     route = await _route_turn(request.message, history)
+    await _learn_models(route)
 
     # Create the response buffer and background task
     buffer: asyncio.Queue = asyncio.Queue()
@@ -1085,16 +1294,18 @@ async def generate_title(request: TitleRequest) -> TitleResponse:
     """Generate a short chat title from the first user message."""
     from agent import llm as llm_mod
 
-    # A title is a quick job: with routing on it goes to the light model, so
-    # it does not load the heavy one next to the light one the chat just used.
-    if llm_mod.routing_active():
-        light = await llm_mod.resolved_light_model()
-        if light:
-            heavy = llm_mod.heavy_model_name()
-            routing.current_route.set(routing.TurnRoute("light", "title", light, heavy))
-    model = llm_mod.get_llm()
     message = _own_words(request.message).strip() or request.message
     fallback = message[:50] + ("…" if len(message) > 50 else "")
+
+    # With routing on, the title is the opening words, with no model call.
+    # On the light model a title prompt would replace the chat's prompt in
+    # Ollama's cache (one per model) and the next turn would re-read all the
+    # instructions and tool schemas; on the heavy one it would load a second
+    # large model next to the light one just to name the chat.
+    if llm_mod.routing_active():
+        return TitleResponse(title=fallback)
+    await _learn_models(None)
+    model = llm_mod.get_llm()
 
     if not model:
         return TitleResponse(title=fallback)
@@ -1109,7 +1320,7 @@ async def generate_title(request: TitleRequest) -> TitleResponse:
                 )
             )
         ])
-        title = content_to_text(response.content).strip().strip('"\'')[:60]
+        title = answer_text(response.content).strip().strip('"\'')[:60]
         return TitleResponse(title=title or fallback)
     except Exception:
         logger.exception("Title generation failed")

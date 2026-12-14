@@ -15,7 +15,7 @@ from typing import Callable, Dict, Optional, Sequence
 
 import structlog
 
-from nova_a2a._content import content_to_text
+from agent.messages import answer_text
 from nova_a2a._tokens import usage_from_message
 from nova_a2a.models import Task, TaskState
 
@@ -127,7 +127,7 @@ async def synthesise(
     prompt = _AGGREGATOR_PROMPT.format(request=request, results=_render(tasks))
     try:
         response = await llm.ainvoke(prompt, config=config)
-        answer = content_to_text(getattr(response, "content", "")).strip()
+        answer = answer_text(getattr(response, "content", "")).strip()
         if on_usage is not None:
             usage = usage_from_message(response)
             if usage:

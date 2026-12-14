@@ -147,9 +147,9 @@ async def _ask_model(text: str, tz: ZoneInfo, now: datetime) -> Optional[dict[st
         logger.warning("schedule parse: model call failed", error=str(exc) or type(exc).__name__)
         return None
 
-    from agent.messages import content_to_text
+    from agent.messages import answer_text
 
-    return _extract_json(content_to_text(getattr(reply, "content", reply)))
+    return _extract_json(answer_text(getattr(reply, "content", reply)))
 
 
 def _words(text: str) -> set[str]:
