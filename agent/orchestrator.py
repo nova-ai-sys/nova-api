@@ -41,6 +41,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
+from agent import routing
 from agent.messages import content_to_text
 from nova_a2a._tokens import merge_usage
 from nova_a2a.aggregator import synthesise
@@ -151,6 +152,10 @@ async def planner_node(state: OrchestratorState, config: Optional[RunnableConfig
     # a conversation's events is to infer where one turn ended.
     run_id = uuid.uuid4().hex[:12]
     logger.info("orchestrated run starting", run_id=run_id, tasks=len(plan))
+    # Several agents is heavy work: the workers and the merge run on the heavy
+    # model even if the message looked simple enough for the light one.
+    if routing.escalate("plan"):
+        logger.info("turn escalated to the heavy model", run_id=run_id, why="plan")
     return {
         "request": request,
         "plan": plan,
@@ -308,7 +313,20 @@ async def fallback_node(state: OrchestratorState, config: Optional[RunnableConfi
     """
     from agent.graph import get_compiled_graph
 
-    result = await get_compiled_graph().ainvoke(dict(state), config=_llm_streaming_config(config))
+    try:
+        result = await get_compiled_graph().ainvoke(
+            dict(state), config=_llm_streaming_config(config)
+        )
+    except Exception as exc:
+        # The light model failed (not installed yet, out of memory, a broken
+        # tool call): the turn is tried once more on the heavy model. A heavy
+        # or unrouted turn has nothing to fall back to and fails as before.
+        if not routing.escalate("error"):
+            raise
+        logger.warning("light model failed, retrying on the heavy model", error=str(exc))
+        result = await get_compiled_graph().ainvoke(
+            dict(state), config=_llm_streaming_config(config)
+        )
     # Only the keys the single-agent graph owns are propagated; `add_messages`
     # would duplicate the history if the whole message list were returned.
     messages = result.get("messages", [])

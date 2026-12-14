@@ -200,11 +200,22 @@ GEMINI_BASE_URL: str = os.getenv(
     "NOVA_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com"
 )
 
+# ── Automatic model routing (Ollama only; see agent/routing.py) ──────
+#
+# Off by default. An empty light model means "qwen3:4b if it is installed",
+# an empty heavy model means "the model chosen above" (MODEL_NAME).
+ROUTING_ENABLED: bool = False
+LIGHT_MODEL: str = ""
+HEAVY_MODEL: str = ""
+#: The light model NOVA suggests when the user has not picked one.
+DEFAULT_LIGHT_MODEL = "qwen3:4b"
+
 
 def _load_persisted_settings() -> None:
     """Override config globals from ``data/settings.json`` if present."""
     global PROVIDER, MODEL_NAME, TEMPERATURE, OLLAMA_BASE_URL
     global OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
+    global ROUTING_ENABLED, LIGHT_MODEL, HEAVY_MODEL
     try:
         data = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
@@ -216,6 +227,9 @@ def _load_persisted_settings() -> None:
     OPENAI_API_KEY = data.get("openai_api_key", OPENAI_API_KEY)
     ANTHROPIC_API_KEY = data.get("anthropic_api_key", ANTHROPIC_API_KEY)
     GEMINI_API_KEY = data.get("gemini_api_key", GEMINI_API_KEY)
+    ROUTING_ENABLED = bool(data.get("routing_enabled", ROUTING_ENABLED))
+    LIGHT_MODEL = str(data.get("light_model", LIGHT_MODEL) or "")
+    HEAVY_MODEL = str(data.get("heavy_model", HEAVY_MODEL) or "")
 
 
 def _persist_settings(updates: dict) -> None:
@@ -328,9 +342,65 @@ if llm is not None:
     logger.info("LLM initialised – provider=%s model=%s", PROVIDER, MODEL_NAME)
 
 
+#: Ollama clients for the models a routed turn asked for, by name. Building one
+#: contacts nothing; Ollama loads the model on the first request.
+_routed_llms: dict[str, Any] = {}
+
+
+def _build_ollama_model(name: str) -> Any:
+    """A client for ``name`` with the same options as the main one."""
+    return ChatOllama(**{**_build_ollama_kwargs(), "model": name})
+
+
+def routing_active() -> bool:
+    """Whether turns are routed between a light and a heavy model."""
+    return ROUTING_ENABLED and PROVIDER == "ollama"
+
+
+def heavy_model_name() -> str:
+    """The model for heavy turns, routines and A2A (the main model by default)."""
+    return HEAVY_MODEL or MODEL_NAME
+
+
+def active_model_name() -> str:
+    """The model that answers in the current context.
+
+    A routed chat turn sets :data:`agent.routing.current_route`; anything else
+    (routines, A2A, the review panel) gets the heavy model while routing is
+    on, and the one main model when it is off or the provider is a cloud one.
+    """
+    if not routing_active():
+        return MODEL_NAME
+    from agent.routing import current_route
+
+    route = current_route.get()
+    return route.model if route is not None and route.model else heavy_model_name()
+
+
 def get_llm() -> Any | None:
-    """Return the configured LLM instance (may be ``None``)."""
-    return llm
+    """Return the LLM for the current context (may be ``None``).
+
+    The main client unless routing picked another model for this turn; never
+    a global change, so two chats running at once each keep their own model.
+    """
+    name = active_model_name()
+    if name == MODEL_NAME or llm is None:
+        return llm
+    if name not in _routed_llms:
+        try:
+            _routed_llms[name] = _build_ollama_model(name)
+        except Exception as exc:
+            logger.error("Failed to build a client for %s: %s", name, exc)
+            return llm
+    return _routed_llms[name]
+
+
+async def resolved_light_model() -> str:
+    """The light model to use: the chosen one, else qwen3:4b if installed, else ''."""
+    if LIGHT_MODEL:
+        return LIGHT_MODEL
+    installed = {m["name"] for m in await list_ollama_models()}
+    return DEFAULT_LIGHT_MODEL if DEFAULT_LIGHT_MODEL in installed else ""
 
 
 async def list_ollama_models() -> list[dict[str, Any]]:
@@ -395,6 +465,9 @@ def get_settings() -> dict:
         "anthropic_key_masked": _mask(ANTHROPIC_API_KEY),
         "gemini_key_set": bool(GEMINI_API_KEY),
         "gemini_key_masked": _mask(GEMINI_API_KEY),
+        "routing_enabled": ROUTING_ENABLED,
+        "light_model": LIGHT_MODEL,
+        "heavy_model": heavy_model_name(),
     }
 
 
@@ -406,6 +479,9 @@ def reinitialize_llm(
     openai_api_key: Optional[str] = None,
     anthropic_api_key: Optional[str] = None,
     gemini_api_key: Optional[str] = None,
+    routing_enabled: Optional[bool] = None,
+    light_model: Optional[str] = None,
+    heavy_model: Optional[str] = None,
 ) -> bool:
     """Reinitialize the LLM with new parameters and persist to ``.env``.
 
@@ -415,6 +491,7 @@ def reinitialize_llm(
     """
     global llm, PROVIDER, MODEL_NAME, TEMPERATURE, OLLAMA_BASE_URL
     global OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
+    global ROUTING_ENABLED, LIGHT_MODEL, HEAVY_MODEL
 
     snapshot = (PROVIDER, MODEL_NAME, TEMPERATURE, OLLAMA_BASE_URL,
                 OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY)
@@ -445,7 +522,14 @@ def reinitialize_llm(
 
     # Commit: build succeeded — persist changed keys to data/settings.json.
     llm = candidate
+    _routed_llms.clear()  # their options (URL, temperature) may have changed
     updates: dict = {}
+    if routing_enabled is not None:
+        ROUTING_ENABLED = updates["routing_enabled"] = bool(routing_enabled)
+    if light_model is not None:
+        LIGHT_MODEL = updates["light_model"] = light_model.strip()
+    if heavy_model is not None:
+        HEAVY_MODEL = updates["heavy_model"] = heavy_model.strip()
     if provider is not None:
         updates["provider"] = PROVIDER
     if model_name is not None:

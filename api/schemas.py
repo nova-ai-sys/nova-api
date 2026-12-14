@@ -79,6 +79,9 @@ class ChatMessage(BaseModel):
     #: Identifier of the orchestrated turn behind this reply, for correlating
     #: it with the logs and events that run emitted.
     run_id: Optional[str] = None
+    #: The model that wrote this reply, and why it was chosen when routing is on.
+    model: Optional[str] = None
+    route_reason: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -227,6 +230,11 @@ class SettingsResponse(BaseModel):
     anthropic_key_masked: str = ""
     gemini_key_set: bool = False
     gemini_key_masked: str = ""
+    #: Automatic model routing (Ollama only): simple turns to ``light_model``,
+    #: the rest to ``heavy_model``. An empty light model means none is installed.
+    routing_enabled: bool = False
+    light_model: str = ""
+    heavy_model: str = ""
 
 
 class SettingsUpdate(BaseModel):
@@ -239,6 +247,9 @@ class SettingsUpdate(BaseModel):
     openai_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
     gemini_api_key: Optional[str] = None
+    routing_enabled: Optional[bool] = None
+    light_model: Optional[str] = Field(None, max_length=200)
+    heavy_model: Optional[str] = Field(None, max_length=200)
 
 
 class OllamaStatusResponse(BaseModel):

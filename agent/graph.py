@@ -283,5 +283,18 @@ async def run_agent_once(
         HumanMessage(content=user_input)
     ]
 
-    result = await get_compiled_graph().ainvoke(input_state)
-    return result
+    # Routines run on the heavy model: nobody is waiting, and they tend to be
+    # the longer jobs. Set here, reset on the way out, so the caller's context
+    # is left as it was.
+    from agent import llm as llm_mod
+    from agent.routing import TurnRoute, current_route
+
+    route = None
+    if llm_mod.routing_active():
+        heavy = llm_mod.heavy_model_name()
+        route = TurnRoute("heavy", "routine", heavy, heavy)
+    token = current_route.set(route)
+    try:
+        return await get_compiled_graph().ainvoke(input_state)
+    finally:
+        current_route.reset(token)

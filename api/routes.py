@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from agent import actions
+from agent import actions, routing
 from agent.messages import content_to_text, last_ai_text
 from agent.orchestrator import get_orchestrator_graph
 from agent.llm import get_settings, list_ollama_models, reinitialize_llm
@@ -85,6 +85,59 @@ _RUN_KEY = "nova_run"
 _NOTE_KEY = "nova_note"
 
 
+def _answered_by() -> dict:
+    """Which model answered this turn and, if it was routed, why."""
+    from agent.llm import active_model_name
+
+    route = routing.current_route.get()
+    if route is not None:
+        return {"model": route.model, "route_reason": route.reason}
+    return {"model": active_model_name()}
+
+
+def _previous_turn_orchestrated(history: list) -> bool:
+    """Whether the last reply in ``history`` came from several agents."""
+    for msg in reversed(history):
+        if isinstance(msg, AIMessage) and _content_to_text(msg.content):
+            return bool(((msg.additional_kwargs or {}).get(_RUN_KEY) or {}).get("plan"))
+    return False
+
+
+async def _route_turn(message: str, history: list) -> routing.TurnRoute | None:
+    """Choose the light or the heavy model for a chat turn; ``None`` if routing is off.
+
+    Called after ``_enter_project``, which says whether the chat is in a project.
+    """
+    from agent import llm as llm_mod
+    from brain.service import current_project
+
+    if not llm_mod.routing_active():
+        return None
+    route, reason = routing.choose_model(
+        message,
+        in_project=bool(current_project.get()),
+        history_len=len(history),
+        previous_orchestrated=_previous_turn_orchestrated(history),
+    )
+    heavy = llm_mod.heavy_model_name()
+    light = await llm_mod.resolved_light_model() if route == "light" else ""
+    if route == "light" and not light:
+        route, reason = "heavy", "no_light_model"
+    turn = routing.TurnRoute(route, reason, light if route == "light" else heavy, heavy)
+    logger.info("turn routed", route=turn.route, reason=turn.reason, model=turn.model)
+    return turn
+
+
+def _heavy_route(reason: str) -> routing.TurnRoute | None:
+    """The heavy model, recorded with ``reason`` (routines, A2A); ``None`` if routing is off."""
+    from agent import llm as llm_mod
+
+    if not llm_mod.routing_active():
+        return None
+    heavy = llm_mod.heavy_model_name()
+    return routing.TurnRoute("heavy", reason, heavy, heavy)
+
+
 def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None:
     """Attach this turn's stats and orchestration run to its final message.
 
@@ -105,6 +158,7 @@ def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None
                 stats["token_usage"] = state["token_usage"]
             if elapsed is not None:
                 stats["elapsed_seconds"] = elapsed
+            stats.update(_answered_by())
             if stats:
                 msg.additional_kwargs[_STATS_KEY] = stats
 
@@ -537,6 +591,7 @@ async def chat(request: ChatRequest) -> ChatResponse:
         session = _get_session(request.session_id)
         _refuse_if_generating(session)
         state = dict(session)
+        routing.current_route.set(await _route_turn(request.message, state.get("messages", [])))
         started = time.monotonic()
         updated_state = await get_orchestrator_graph().ainvoke(
             {
@@ -601,6 +656,7 @@ async def run_turn_for_a2a(session_id: str, message: str) -> str:
     """
     actions.current_session.set(session_id)
     actions.current_origin.set("a2a")
+    routing.current_route.set(_heavy_route("a2a"))
     state = dict(_get_session(session_id))
     started = time.monotonic()
     updated_state = await get_orchestrator_graph().ainvoke(
@@ -676,6 +732,8 @@ async def get_history(session_id: str) -> HistoryResponse:
                 plan=_build_task_states(run.get("plan") or [], run.get("results") or []),
                 run_id=run.get("run_id") or None,
                 note=(msg.additional_kwargs or {}).get(_NOTE_KEY),
+                model=stats.get("model"),
+                route_reason=stats.get("route_reason"),
             ))
             pending_tools = []
         elif isinstance(msg, ToolMessage):
@@ -778,6 +836,7 @@ async def _run_langgraph_task(
     session_id: str,
     input_state: Dict[str, Any],
     buffer: asyncio.Queue,
+    route: routing.TurnRoute | None = None,
 ) -> None:
     """Background task: run LangGraph and push SSE events into *buffer*.
 
@@ -794,6 +853,8 @@ async def _run_langgraph_task(
     # is what any service tool called during the turn records against.
     actions.current_session.set(session_id)
     actions.current_origin.set("chat")
+    # The model this turn runs on; read by ``get_llm`` in every node.
+    routing.current_route.set(route)
     last = (input_state.get("messages") or [None])[-1]
     actions.current_message.set(content_to_text(last.content) if isinstance(last, HumanMessage) else "")
     tools_used: list[dict] = []
@@ -933,6 +994,7 @@ async def _run_langgraph_task(
                 "total_tokens": (final_state or {}).get("total_tokens", 0),
                 "iteration_count": (final_state or {}).get("iteration_count", 0),
                 "elapsed_seconds": elapsed,
+                **_answered_by(),
             }
         )
         await buffer.put(_STREAM_END)
@@ -964,11 +1026,12 @@ async def chat_stream(request: ChatRequest):
     ]
     input_state["plan"] = session.get("plan", [])
     input_state["results"] = session.get("results", [])
+    route = await _route_turn(request.message, history)
 
     # Create the response buffer and background task
     buffer: asyncio.Queue = asyncio.Queue()
     task = asyncio.create_task(
-        _run_langgraph_task(request.session_id, input_state, buffer)
+        _run_langgraph_task(request.session_id, input_state, buffer, route)
     )
 
     # Store references in the session so other endpoints can inspect state
@@ -1020,9 +1083,16 @@ async def stop_generation(session_id: str) -> dict:
 @router.post("/chat/title", response_model=TitleResponse)
 async def generate_title(request: TitleRequest) -> TitleResponse:
     """Generate a short chat title from the first user message."""
-    from agent.llm import get_llm
+    from agent import llm as llm_mod
 
-    model = get_llm()
+    # A title is a quick job: with routing on it goes to the light model, so
+    # it does not load the heavy one next to the light one the chat just used.
+    if llm_mod.routing_active():
+        light = await llm_mod.resolved_light_model()
+        if light:
+            heavy = llm_mod.heavy_model_name()
+            routing.current_route.set(routing.TurnRoute("light", "title", light, heavy))
+    model = llm_mod.get_llm()
     message = _own_words(request.message).strip() or request.message
     fallback = message[:50] + ("…" if len(message) > 50 else "")
 
@@ -1051,7 +1121,17 @@ async def generate_title(request: TitleRequest) -> TitleResponse:
 @router.get("/settings", response_model=SettingsResponse)
 async def get_settings_endpoint() -> SettingsResponse:
     """Return current LLM settings."""
-    return SettingsResponse(**get_settings())
+    return await _settings_response()
+
+
+async def _settings_response() -> SettingsResponse:
+    """The settings, with the light model's default resolved (qwen3:4b if installed)."""
+    from agent.llm import resolved_light_model
+
+    settings = get_settings()
+    if settings["provider"] == "ollama" and not settings["light_model"]:
+        settings["light_model"] = await resolved_light_model()
+    return SettingsResponse(**settings)
 
 
 @router.put("/settings", response_model=SettingsResponse)
@@ -1065,13 +1145,16 @@ async def update_settings(body: SettingsUpdate) -> SettingsResponse:
         openai_api_key=body.openai_api_key,
         anthropic_api_key=body.anthropic_api_key,
         gemini_api_key=body.gemini_api_key,
+        routing_enabled=body.routing_enabled,
+        light_model=body.light_model,
+        heavy_model=body.heavy_model,
     )
     if not ok:
         raise HTTPException(
             status_code=400,
             detail="Failed to apply settings (check the API key / that Ollama is running)",
         )
-    return SettingsResponse(**get_settings())
+    return await _settings_response()
 
 
 # ── Ollama model listing ────────────────────────────────────────────

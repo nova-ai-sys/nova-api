@@ -33,3 +33,13 @@ def isolate_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("NOVA_WORKSPACE_DIR", str(tmp_path / "workspace"))
     # The brain is the user's memory; never the real nova-sys folder.
     monkeypatch.setenv("NOVA_SYS_DIR", str(tmp_path / "nova-sys"))
+
+    # Settings changed through reinitialize_llm are persisted; never into the
+    # owner's real data/settings.json. Routing starts off whatever that file
+    # says, so a test only sees it when it turns it on.
+    from agent import llm
+
+    monkeypatch.setattr(llm, "_SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(llm, "ROUTING_ENABLED", False)
+    monkeypatch.setattr(llm, "LIGHT_MODEL", "")
+    monkeypatch.setattr(llm, "HEAVY_MODEL", "")
