@@ -1373,7 +1373,7 @@ async def run_scheduled_task_now(task_id: str) -> dict:
     if outcome == "missing":
         raise HTTPException(status_code=404, detail="Scheduled task not found")
     if outcome == "running":
-        raise HTTPException(status_code=409, detail="This automation is already running")
+        raise HTTPException(status_code=409, detail="This routine is already running")
     return {"started": True, "task_id": task_id}
 
 
