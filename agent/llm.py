@@ -164,7 +164,8 @@ OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 # ``NOVA_MODEL_NAME`` override it.
 MODEL_NAME: str = os.getenv("NOVA_MODEL_NAME", "").strip() or recommended_model()
 TEMPERATURE: float = float(os.getenv("NOVA_TEMPERATURE", "0.7"))
-KEEP_ALIVE: int = int(os.getenv("NOVA_KEEP_ALIVE", "-1"))
+# Five idle minutes, then Ollama frees the memory; the next message loads it again.
+KEEP_ALIVE: int = int(os.getenv("NOVA_KEEP_ALIVE", "300"))
 # Ollama defaults to a very small context window (2048 tokens on most models),
 # and NOVA's system prompt plus ~40 tool schemas exceed even 8192: Ollama then
 # truncates from the top, the model loses its instructions and tool definitions,
