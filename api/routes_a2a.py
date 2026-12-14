@@ -21,10 +21,14 @@ Two routers, mounted differently on purpose:
     reason as the card: the URL a peer reads from the card must be the URL it
     can post to.
 
-Inbound tasks need a bearer token: ``NOVA_A2A_TOKEN`` on this side, sent by
-the peer as ``Authorization: Bearer <token>``. Without it the endpoint is
-off (403): a task runs NOVA's whole agent, with the user's connected
-accounts, so nobody may hand it work just by reaching the port.
+Who may send a task: a program on this same computer (a coding assistant,
+a script) needs nothing — the request must come from loopback, name a
+loopback host and carry no proxy headers, so a tunnel or a reverse proxy
+never counts as "this computer". Anything else needs a bearer token:
+``NOVA_A2A_TOKEN`` on this side, sent as ``Authorization: Bearer <token>``;
+without one set, the endpoint refuses it (403). A task runs NOVA's whole
+agent, with the user's connected accounts, so nobody may hand it work just
+by reaching the port.
 
 Only ``message/send`` is served. ``message/stream`` is the natural follow-up
 and would let a caller watch NOVA's own agents work, the way its UI does.
@@ -33,6 +37,7 @@ and would let a caller watch NOVA's own agents work, the way its UI does.
 from __future__ import annotations
 
 import hmac
+from urllib.parse import urlsplit
 import os
 import re
 import uuid
@@ -76,15 +81,39 @@ def _text_of_message(message: Dict[str, Any]) -> str:
     return "\n".join(chunk for chunk in chunks if chunk).strip()
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "forwarded", "x-real-ip", "cf-connecting-ip")
+
+
+def _from_this_computer(request: Request) -> bool:
+    """Whether the caller is a program on this machine, talking to it directly.
+
+    The socket must be loopback, and so must the Host it asked for; any proxy
+    header means the request was relayed (a tunnel, a reverse proxy), and a
+    relayed request may have started anywhere.
+    """
+    peer = request.client.host if request.client else ""
+    if peer not in _LOOPBACK_HOSTS:
+        return False
+    host = urlsplit(f"//{request.headers.get('host', '')}").hostname or ""
+    if host.lower() not in _LOOPBACK_HOSTS:
+        return False
+    return not any(h in request.headers for h in _PROXY_HEADERS)
+
+
 def _check_token(request: Request) -> JSONResponse | None:
     """``None`` when the caller may send a task, else the refusal to return."""
     expected = os.getenv("NOVA_A2A_TOKEN", "").strip()
     if not expected:
+        if _from_this_computer(request):
+            return None
         return JSONResponse(
-            {"detail": "Inbound A2A is disabled on this NOVA. Set NOVA_A2A_TOKEN "
-                       "to accept tasks from other agents."},
+            {"detail": "This NOVA only takes tasks from programs on its own computer. "
+                       "Set NOVA_A2A_TOKEN to accept them from elsewhere."},
             status_code=403,
         )
+    if _from_this_computer(request) and not request.headers.get("authorization"):
+        return None
     scheme, _, given = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not hmac.compare_digest(
         given.strip().encode(), expected.encode()

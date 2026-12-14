@@ -90,3 +90,40 @@ async def test_outbound_calls_send_the_token_configured_for_that_peer(monkeypatc
     assert sent[0]["headers"] == {"Authorization": "Bearer tok-acme=="}
     assert sent[1]["headers"] == {"Authorization": "Bearer tok-other"}
     assert sent[2]["headers"] == {}
+
+
+@pytest.fixture
+def local_client(monkeypatch):
+    async def answer(session_id, text):
+        return "hello"
+
+    monkeypatch.setattr("api.routes.run_turn_for_a2a", answer)
+    return TestClient(create_app(), base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+
+
+def test_a_program_on_this_computer_needs_no_token(local_client, monkeypatch):
+    monkeypatch.delenv("NOVA_A2A_TOKEN", raising=False)
+    r = local_client.post("/a2a", json=TASK)
+    assert r.status_code == 200
+    assert r.json()["result"]["parts"][0]["text"] == "hello"
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"X-Forwarded-For": "203.0.113.7"},
+        {"CF-Connecting-IP": "203.0.113.7"},
+        {"Host": "nova.example.com"},
+    ],
+)
+def test_a_relayed_request_is_not_this_computer(local_client, monkeypatch, headers):
+    monkeypatch.delenv("NOVA_A2A_TOKEN", raising=False)
+    r = local_client.post("/a2a", json=TASK, headers=headers)
+    assert r.status_code in (400, 403, 421)
+
+
+def test_a_local_program_with_a_wrong_token_is_still_refused(local_client, monkeypatch):
+    monkeypatch.setenv("NOVA_A2A_TOKEN", "s3cret-token")
+    assert local_client.post("/a2a", json=TASK).status_code == 200
+    r = local_client.post("/a2a", json=TASK, headers={"Authorization": "Bearer wrong"})
+    assert r.status_code == 401

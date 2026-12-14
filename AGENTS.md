@@ -9,7 +9,7 @@ the public site live in `nova-frontend`, `nova-docs` and `nova-landing`.
 It runs on the user's own machine. There is no deployment and no login;
 what protects the user is in the code instead: the API answers on 127.0.0.1 and to
 loopback hosts only unless `NOVA_ALLOW_LAN=true` (`api/origin_guard.py`), inbound
-A2A needs `NOVA_A2A_TOKEN`, file tools only read the workspace folder, generated
+A2A from another machine needs `NOVA_A2A_TOKEN` (local programs need none), file tools only read the workspace folder, generated
 code runs in a sandbox (the container, or macOS `sandbox-exec`; unsandboxed runs
 wait for confirmation), secrets at rest are encrypted with a key kept in the OS
 keychain or a per-user key file outside `data/` (`connections/crypto.py`), and
