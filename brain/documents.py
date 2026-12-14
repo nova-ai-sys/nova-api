@@ -268,6 +268,8 @@ def _as_document(note: Note, project: Project) -> dict[str, Any]:
         "chunks": _number(meta.get("chunks")),
         "note_path": note.path,
         "source_url": _word(meta.get("source_url")) or None,
+        # Where in the drive it came from ("Marketing › 2026"), for a folder import.
+        "source_path": _word(meta.get("source_path")) or None,
         "status": "ready",
         "added_at": _word(meta.get("created")),
     }
@@ -289,6 +291,17 @@ def count_documents(slug: str) -> int:
     return sum(1 for path in get_vault().paths(project=slug) if path.startswith(prefix))
 
 
+def documents_by_source(project: Project, kind: str) -> dict[str, Note]:
+    """The project's documents from one drive, by the drive's id for the file."""
+    found: dict[str, Note] = {}
+    for note in get_vault().notes(project=project.slug):
+        if note.type is NoteType.DOCUMENT and _word(note.meta.get("kind")) == kind:
+            source_id = _word(note.meta.get("source_id"))
+            if source_id:
+                found.setdefault(source_id, note)
+    return found
+
+
 async def add_document(
     project: Project,
     name: str,
@@ -296,8 +309,17 @@ async def add_document(
     kind: str = "upload",
     source_url: str | None = None,
     source_id: str | None = None,
+    *,
+    extra_meta: dict[str, Any] | None = None,
+    replace: Note | None = None,
+    sync: bool = True,
 ) -> dict[str, Any]:
-    """Read ``data`` and keep its text as a note in the project. The bytes are dropped."""
+    """Read ``data`` and keep its text as a note in the project. The bytes are dropped.
+
+    ``replace`` is the note of an earlier copy of the same file (a Drive file
+    that changed since): it is rewritten in place and keeps its id. ``sync``
+    off leaves the brain's index to the caller, which syncs once for many.
+    """
     if len(data) > MAX_FILE_SIZE:
         raise UnsupportedDocument(f"'{name}' is larger than {MAX_FILE_SIZE // (1024 * 1024)} MB.")
     # Parsing is slow, pure CPU: in a thread, so chats keep streaming.
@@ -305,12 +327,6 @@ async def add_document(
     from brain.index import chunk_text
 
     vault = get_vault()
-    stem = slugify(name.rsplit(".", 1)[0])
-    path = f"projects/{project.slug}/documents/{stem}.md"
-    n = 2
-    while vault.exists(path):
-        path = f"projects/{project.slug}/documents/{stem}-{n}.md"
-        n += 1
     meta: dict[str, Any] = {
         "title": name,
         "kind": kind,
@@ -322,14 +338,30 @@ async def add_document(
         meta["source_url"] = source_url
     if source_id:
         meta["source_id"] = source_id
-    note = vault.write(
-        Note(path=path, body=f"# {name}\n\n{scrub(text)}\n", meta=meta).stamp(NoteType.DOCUMENT, origin=kind)
-    )
-    try:
-        await get_index().sync()
-    except Exception:
-        logger.warning("brain sync after adding a document failed", exc_info=True)
-    logger.info("document added", project=project.slug, name=name, chars=len(text))
+    for key, value in (extra_meta or {}).items():
+        if value is not None:
+            meta[key] = value
+    body = f"# {name}\n\n{scrub(text)}\n"
+    if replace is not None and vault.exists(replace.path):
+        current = vault.read(replace.path)
+        # Its id, its creation date and anything the user added stay.
+        current.meta.update(meta)
+        current.body = body
+        note = vault.write(current.stamp(NoteType.DOCUMENT, origin=kind))
+    else:
+        stem = slugify(name.rsplit(".", 1)[0])
+        path = f"projects/{project.slug}/documents/{stem}.md"
+        n = 2
+        while vault.exists(path):
+            path = f"projects/{project.slug}/documents/{stem}-{n}.md"
+            n += 1
+        note = vault.write(Note(path=path, body=body, meta=meta).stamp(NoteType.DOCUMENT, origin=kind))
+    if sync:
+        try:
+            await get_index().sync()
+        except Exception:
+            logger.warning("brain sync after adding a document failed", exc_info=True)
+    logger.info("document added", project=project.slug, name=name, chars=len(text), updated=replace is not None)
     return _as_document(note, project)
 
 
