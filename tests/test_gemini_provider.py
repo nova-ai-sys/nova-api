@@ -23,7 +23,9 @@ def test_gemini_is_built_with_the_key_and_the_pinned_endpoint(clean):
     assert model.model.endswith("gemini-2.5-flash")
     assert hasattr(model, "bind_tools")
     saved = clean.read_text()
-    assert '"provider": "gemini"' in saved and "AIza-test-key-0123456789" in saved
+    # Saved, but encrypted: the key itself never reaches the file.
+    assert '"provider": "gemini"' in saved and '"gemini_api_key": "enc:v1:' in saved
+    assert "AIza-test-key-0123456789" not in saved
 
 
 def test_gemini_without_a_key_changes_nothing(clean, monkeypatch):

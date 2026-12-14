@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -213,41 +214,137 @@ HEAVY_MODEL: str = ""
 DEFAULT_LIGHT_MODEL = "qwen3:4b"
 
 
+#: Settings that are secrets: encrypted in the settings file, never returned by the API.
+SECRET_SETTINGS = ("openai_api_key", "anthropic_api_key", "gemini_api_key")
+
+#: Prefix of an encrypted value in the settings file (Fernet, key from
+#: ``connections.crypto``: the OS keychain or a per-user key file).
+_ENCRYPTED_PREFIX = "enc:v1:"
+
+
+def _read_settings_raw() -> dict:
+    """The settings file as stored (secrets still encrypted), or ``{}``."""
+    try:
+        data = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    except OSError as exc:
+        logger.warning("Settings file unreadable: %s", type(exc).__name__)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _seal(value: str) -> str:
+    """Encrypt a secret for the settings file. Raises when no key is available."""
+    from connections.crypto import encrypt
+
+    return _ENCRYPTED_PREFIX + encrypt(value)
+
+
+def _unseal(name: str, value: Any) -> str | None:
+    """A secret as stored -> its plain value; ``None`` when it cannot be read."""
+    if not isinstance(value, str) or not value.startswith(_ENCRYPTED_PREFIX):
+        return value if isinstance(value, str) else None
+    from connections.crypto import decrypt
+
+    plain = decrypt(value[len(_ENCRYPTED_PREFIX):])
+    if plain is None:
+        logger.warning("Stored %s could not be decrypted; enter it again in Settings", name)
+    return plain
+
+
+def _write_settings_raw(data: dict) -> None:
+    """Replace the settings file atomically, readable by this user only (0600)."""
+    _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        prefix=f".{_SETTINGS_PATH.name}.", suffix=".tmp", dir=_SETTINGS_PATH.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:  # mkstemp creates it 0600
+            json.dump(data, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, _SETTINGS_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(_SETTINGS_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def _migrate_plaintext_secrets(raw: dict) -> None:
+    """Rewrite a settings file that still holds API keys in plain text.
+
+    Earlier versions stored them as typed. Done in place and atomically: the
+    file is replaced by its encrypted equivalent in one rename, and no
+    plaintext copy is left behind. If no key is available the file is left
+    as it is and the migration is tried again on the next start.
+    """
+    plain = [
+        name for name in SECRET_SETTINGS
+        if isinstance(raw.get(name), str) and raw[name] and not raw[name].startswith(_ENCRYPTED_PREFIX)
+    ]
+    try:
+        if plain:
+            sealed = dict(raw)
+            for name in plain:
+                sealed[name] = _seal(raw[name])
+            _write_settings_raw(sealed)
+            logger.info("Encrypted %d API key(s) in the settings file", len(plain))
+        elif _SETTINGS_PATH.exists() and (_SETTINGS_PATH.stat().st_mode & 0o077):
+            os.chmod(_SETTINGS_PATH, 0o600)
+    except Exception as exc:
+        logger.warning("Could not encrypt the settings file yet: %s", type(exc).__name__)
+
+
 def _load_persisted_settings() -> None:
     """Override config globals from ``data/settings.json`` if present."""
     global PROVIDER, MODEL_NAME, TEMPERATURE, OLLAMA_BASE_URL
     global OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
     global ROUTING_ENABLED, LIGHT_MODEL, HEAVY_MODEL
-    try:
-        data = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+    data = _read_settings_raw()
+    if not data:
         return
+    _migrate_plaintext_secrets(data)
     PROVIDER = str(data.get("provider", PROVIDER)).lower()
     MODEL_NAME = data.get("model_name", MODEL_NAME)
     TEMPERATURE = float(data.get("temperature", TEMPERATURE))
     OLLAMA_BASE_URL = data.get("ollama_base_url", OLLAMA_BASE_URL)
-    OPENAI_API_KEY = data.get("openai_api_key", OPENAI_API_KEY)
-    ANTHROPIC_API_KEY = data.get("anthropic_api_key", ANTHROPIC_API_KEY)
-    GEMINI_API_KEY = data.get("gemini_api_key", GEMINI_API_KEY)
+    if "openai_api_key" in data:
+        OPENAI_API_KEY = _unseal("openai_api_key", data["openai_api_key"]) or OPENAI_API_KEY
+    if "anthropic_api_key" in data:
+        ANTHROPIC_API_KEY = _unseal("anthropic_api_key", data["anthropic_api_key"]) or ANTHROPIC_API_KEY
+    if "gemini_api_key" in data:
+        GEMINI_API_KEY = _unseal("gemini_api_key", data["gemini_api_key"]) or GEMINI_API_KEY
     ROUTING_ENABLED = bool(data.get("routing_enabled", ROUTING_ENABLED))
     LIGHT_MODEL = str(data.get("light_model", LIGHT_MODEL) or "")
     HEAVY_MODEL = str(data.get("heavy_model", HEAVY_MODEL) or "")
 
 
 def _persist_settings(updates: dict) -> None:
-    """Merge ``updates`` into ``data/settings.json``."""
+    """Merge ``updates`` into ``data/settings.json``, encrypting secrets.
+
+    A secret that cannot be encrypted (no key reachable) is kept in memory
+    for this run and not written, rather than written in plain text.
+    """
     try:
-        _SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        current: dict = {}
-        if _SETTINGS_PATH.exists():
-            try:
-                current = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                current = {}
-        current.update(updates)
-        _SETTINGS_PATH.write_text(json.dumps(current, indent=2), encoding="utf-8")
+        current = _read_settings_raw()
+        for name, value in updates.items():
+            if name in SECRET_SETTINGS and value:
+                try:
+                    current[name] = _seal(str(value))
+                except Exception as exc:
+                    logger.warning("Not saving %s: it could not be encrypted (%s)", name, type(exc).__name__)
+            else:
+                current[name] = value
+        _write_settings_raw(current)
     except Exception as exc:  # pragma: no cover
-        logger.warning("Failed to persist settings: %s", exc)
+        logger.warning("Failed to persist settings: %s", type(exc).__name__)
 
 
 _load_persisted_settings()
