@@ -21,6 +21,9 @@ from nova_mcp.servers._common import (
     ServiceError,
     bullet_list,
     call_api,
+    human_datetime,
+    md_link,
+    parse_datetime,
     truncate,
 )
 
@@ -90,9 +93,11 @@ async def github_list_repositories(max_results: int = 20, sort: str = "updated")
         return await _install_hint()
 
     lines = [
-        f"{r.get('full_name', '?')} ({'private' if r.get('private') else 'public'}) — "
+        f"{md_link(r.get('full_name', '?'), r.get('html_url', ''))} "
+        f"({'private' if r.get('private') else 'public'}) — "
         f"{truncate(r.get('description'), 90) or 'no description'} — "
-        f"{r.get('language') or 'n/a'} — updated {r.get('updated_at', '?')}"
+        f"{r.get('language') or 'n/a'} — updated "
+        f"{human_datetime(parse_datetime(r.get('updated_at', '')))}"
         for r in (repos or [])
     ]
     return bullet_list(lines, "No repositories found.")
@@ -179,9 +184,12 @@ async def github_list_commits(
     for item in commits or []:
         commit = item.get("commit", {})
         author = (commit.get("author") or {}).get("name", "?")
-        date = (commit.get("author") or {}).get("date", "?")
-        message = truncate((commit.get("message") or "").splitlines()[0], 90)
-        lines.append(f"{item.get('sha', '')[:7]} {date} — {author} — {message}")
+        date = human_datetime(parse_datetime((commit.get("author") or {}).get("date", "")))
+        message = truncate(((commit.get("message") or "").splitlines() or [""])[0], 90)
+        sha = item.get("sha", "")[:7]
+        lines.append(
+            f"{md_link(f'{sha} {message}', item.get('html_url', ''))} — {author} — {date}"
+        )
 
     return bullet_list(lines, f"No commits found in {repo}.")
 
@@ -218,9 +226,9 @@ async def github_list_issues(
             continue
         label_names = ", ".join(label["name"] for label in issue.get("labels", []))
         suffix = f" [{label_names}]" if label_names else ""
+        title = f"#{issue.get('number')} {issue.get('title', '?')}"
         lines.append(
-            f"#{issue.get('number')} {issue.get('title', '?')} "
-            f"({issue.get('state')}){suffix} — {issue.get('html_url', '')}"
+            f"{md_link(title, issue.get('html_url', ''))} ({issue.get('state')}){suffix}"
         )
     return bullet_list(lines, f"No {state} issues in {repo}.")
 
@@ -324,9 +332,9 @@ async def github_list_pull_requests(
         return str(exc)
 
     lines = [
-        f"#{p.get('number')} {p.get('title', '?')} "
+        f"{md_link('#' + str(p.get('number')) + ' ' + str(p.get('title', '?')), p.get('html_url', ''))} "
         f"({p.get('head', {}).get('ref', '?')} → {p.get('base', {}).get('ref', '?')}) "
-        f"by {(p.get('user') or {}).get('login', '?')} — {p.get('html_url', '')}"
+        f"by {(p.get('user') or {}).get('login', '?')}"
         for p in (pulls or [])
     ]
     return bullet_list(lines, f"No {state} pull requests in {repo}.")
