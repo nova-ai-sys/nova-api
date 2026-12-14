@@ -6,10 +6,15 @@ LangChain/LangGraph with a local Ollama LLM backend and a FastAPI REST API.
 This repository holds the agent and the API; the web UI, the documentation and
 the public site live in `nova-frontend`, `nova-docs` and `nova-landing`.
 
-It runs on the user's own machine. There is no deployment and no authentication;
-what protects the user is in the code instead: file tools only read the workspace
-folder, generated code runs in the sandbox container, and service tools that send,
-create or delete wait for the user's confirmation (`agent/actions.py`).
+It runs on the user's own machine. There is no deployment and no login;
+what protects the user is in the code instead: the API answers on 127.0.0.1 and to
+loopback hosts only unless `NOVA_ALLOW_LAN=true` (`api/origin_guard.py`), inbound
+A2A needs `NOVA_A2A_TOKEN`, file tools only read the workspace folder, generated
+code runs in a sandbox (the container, or macOS `sandbox-exec`; unsandboxed runs
+wait for confirmation), secrets at rest are encrypted with a key kept in the OS
+keychain or a per-user key file outside `data/` (`connections/crypto.py`), and
+service tools that send, create or delete wait for the user's confirmation
+(`agent/actions.py`).
 
 ## Key Directories
 - `agent/` - LangGraph single-agent graph, nodes, orchestrator, LLM client, the
