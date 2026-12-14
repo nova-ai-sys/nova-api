@@ -323,12 +323,33 @@ async def test_a_multi_agent_plan_escalates_the_turn(models, monkeypatch):
     monkeypatch.setattr(orchestrator, "available_agents", agents)
     monkeypatch.setattr(orchestrator, "build_plan", plan)
 
-    route = TurnRoute("light", "simple", LIGHT, HEAVY)
+    # A light turn the planner does see (any reason but "simple", which skips
+    # it) moves to the heavy model when the plan needs several agents.
+    route = TurnRoute("light", "manual", LIGHT, HEAVY)
     token = routing.current_route.set(route)
     try:
         await orchestrator.planner_node({"messages": [HumanMessage(content="correo y calendario")]})
         assert (route.model, route.reason) == (HEAVY, "escalated:plan")
         assert llm.get_llm() is llm.llm  # the workers and the merge get the heavy model
+    finally:
+        routing.current_route.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_a_simple_light_turn_never_calls_the_planner(models, monkeypatch):
+    from agent import orchestrator
+
+    async def plan(*args, **kwargs):
+        raise AssertionError("the planner must not run on a simple light turn")
+
+    monkeypatch.setattr(orchestrator, "worth_planning", lambda request: True)
+    monkeypatch.setattr(orchestrator, "build_plan", plan)
+    route = TurnRoute("light", "simple", LIGHT, HEAVY)
+    token = routing.current_route.set(route)
+    try:
+        # The comma used to make this look like two jobs: a planner call first.
+        update = await orchestrator.planner_node({"messages": [HumanMessage(content="hola, que tal?")]})
+        assert update["plan"] == [] and route.model == LIGHT
     finally:
         routing.current_route.reset(token)
 
@@ -360,3 +381,21 @@ async def test_routines_and_a2a_use_the_heavy_model(models, monkeypatch):
 
     await asyncio.create_task(a2a())
     assert seen == [HEAVY, HEAVY]
+
+
+@pytest.mark.asyncio
+async def test_a_simple_turn_makes_exactly_one_model_call(models):
+    """Before: planner (the comma looked like a second job) + agent = 2 calls."""
+    events = await _turn("one-call", "hola, que tal?")
+    done = [e for e in events if e["type"] == "done"][0]
+    assert (done["model"], done["route_reason"]) == (LIGHT, "simple")
+    assert FakeLLM.calls == [(LIGHT, "hola, que tal?")]
+
+
+@pytest.mark.asyncio
+async def test_a_title_with_routing_on_calls_no_model(models):
+    from api import routes
+    from api.schemas import TitleRequest
+
+    title = await routes.generate_title(TitleRequest(message="hola, que tal?"))
+    assert title.title == "hola, que tal?" and FakeLLM.calls == []

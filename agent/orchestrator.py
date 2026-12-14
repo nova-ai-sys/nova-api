@@ -133,6 +133,14 @@ async def planner_node(state: OrchestratorState, config: Optional[RunnableConfig
         return {"request": "", "plan": []}
 
     conversation = _conversation_context(state)
+    # Routing already read this message and found nothing in it that needs
+    # more than a quick answer (no list, no "and then", no long text). A
+    # planner call would cost a whole model call before the reply starts --
+    # most of the wait on "hola, ¿qué tal?" -- to say "no plan".
+    route = routing.current_route.get()
+    if route is not None and route.route == "light" and route.reason == "simple":
+        logger.info("planner skipped: simple turn on the light model")
+        return {"request": request, "plan": [], "conversation": conversation}
     if not worth_planning(request):
         logger.info("planner skipped: single-job request")
         return {"request": request, "plan": [], "conversation": conversation}

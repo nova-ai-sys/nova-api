@@ -326,13 +326,13 @@ async def remember_conversation(
 
     from langchain_core.messages import HumanMessage
 
-    from agent.messages import content_to_text
+    from agent.messages import answer_text
 
     try:
         response = await llm.ainvoke(
             [HumanMessage(content=PROMPT.format(profile=profile_text[:3000], conversation=transcript))]
         )
-        data = _parse(content_to_text(response.content))
+        data = _parse(answer_text(response.content))
     except Exception:
         logger.warning("conversation write-up failed", session_id=session_id, exc_info=True)
         return None
@@ -425,6 +425,14 @@ def schedule(session_id: str, messages: list[dict[str, str]], project: str | Non
         previous.cancel()
 
     async def later() -> None:
+        # This task copies the context of the chat turn that scheduled it,
+        # route included: left alone, the write-up (and the review it starts)
+        # would run on the light model between two of the user's turns and
+        # evict that model's prompt cache. Background work gets the heavy
+        # model, as routines do.
+        from agent import routing
+
+        routing.current_route.set(None)
         try:
             await asyncio.sleep(WRITE_DELAY)
             await remember_conversation(session_id, messages, project)

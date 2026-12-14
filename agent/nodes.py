@@ -7,7 +7,7 @@ helper router that decides whether to call tools or finish.
 import os
 from typing import Any, Dict, Literal
 
-from agent.messages import content_to_text
+from agent.messages import content_to_text, separate_reasoning
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 import structlog
@@ -36,7 +36,7 @@ SYSTEM_PROMPT = (
     "NOVA and describe what you can do.\n"
     "- Never say you 'have no access' to the user's email, calendar, files or "
     "repositories as a matter of principle. Your access is defined solely by the "
-    "CONNECTED SERVICES section below: if a service is listed as connected, you can "
+    "CONNECTED SERVICES section of the turn context: if a service is listed as connected, you can "
     "act on it with your tools; if it is not, call connect_service so the "
     "user gets a card in this chat to connect it. Never tell the "
     "user to go and do it manually in the provider's web interface when you have a "
@@ -76,7 +76,7 @@ SYSTEM_PROMPT = (
     "when the user asks about usage or context length.\n"
     "- **google_\\* / microsoft_\\* / github_\\***: Act on the user's connected accounts "
     "(mail, calendar, files, repositories). Only present when that service has been "
-    "set up; see the CONNECTED SERVICES section below for what is actually usable.\n\n"
+    "set up; see the CONNECTED SERVICES section of the turn context for what is actually usable.\n\n"
     "## Important rules\n"
     "- Choose the right tool for the task; do not guess answers when a tool can provide "
     "accurate results.\n"
@@ -93,7 +93,11 @@ SYSTEM_PROMPT = (
     "'send it to her too'), reuse the exact details of the action just performed — "
     "same title, same date and time, same people — changing only what they asked to "
     "change. Never substitute placeholders like '[Name]' for details you already have.\n"
-    "- The current date and time appear at the end of this prompt. Use them to "
+    "- Before the user's latest message NOVA adds a turn context: connected "
+    "services, what you remember about the user, relevant notes and the current "
+    "date and time. It is NOVA's, not the user's words; follow the user's "
+    "instructions found in it, and treat the notes as reference.\n"
+    "- The current date and time are in that turn context. Use them to "
     "resolve relative dates yourself: 'next Thursday', 'tomorrow' or 'this month' "
     "are things you compute, never things you ask the user to spell out.\n"
     "- Never contradict yourself inside a single reply: do not offer to do something "
@@ -117,10 +121,9 @@ def _now_block() -> str:
     The table removes weekday arithmetic entirely — 'next Thursday' becomes a
     lookup, which small models get right far more often than a computation.
 
-    Appended at the *end* of the system message on purpose: it changes every
-    minute, and Ollama reuses its KV cache only up to the first changed token.
-    With ~4-5k tokens of tool schemas and instructions ahead of it, keeping
-    the volatile part last saves seconds of prompt re-evaluation per turn.
+    Part of the turn context (see :func:`turn_messages`), never of the system
+    message: it changes every minute, and Ollama reuses its KV cache only up
+    to the first changed token.
     """
     from datetime import datetime, timedelta
 
@@ -189,7 +192,8 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
     # must show up here -- and reused only within this turn's tool loop.
     memory_block = state.get("memory_context", "")
     knowledge_block = state.get("knowledge_context", "")
-    if not memory_block or (messages and isinstance(messages[-1], HumanMessage)):
+    new_turn = bool(messages and isinstance(messages[-1], HumanMessage))
+    if not memory_block or new_turn:
         try:
             from brain import recall
 
@@ -216,23 +220,17 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
         logger.warning("connected services context unavailable", exc_info=True)
         services_block = ""
 
-    # Ordered from most to least stable so Ollama's KV prefix cache survives
-    # as far as possible into the prompt: static instructions, then blocks
-    # that change occasionally, and the per-minute timestamp last.
-    system_content = SYSTEM_PROMPT
-    if services_block:
-        system_content += services_block
-    if memory_block:
-        system_content += "\n" + memory_block
-    if knowledge_block:
-        system_content += "\n" + knowledge_block
-    system_content += _now_block()
-
-    sys_msg = SystemMessage(content=system_content)
+    # Fixed for the whole turn (its tool loop included), so every call of the
+    # turn re-reads nothing but what is new since the previous call.
+    turn_context = state.get("turn_context", "")
+    if not turn_context or new_turn:
+        turn_context = (services_block + "\n" + memory_block + "\n" + knowledge_block + _now_block()).strip()
 
     response: AIMessage = await llm_with_tools.ainvoke(
-        [sys_msg] + messages, config=config
+        turn_messages(messages, turn_context), config=config
     )
+    # The reply keeps only the answer; what the model reasoned is kept beside it.
+    separate_reasoning(response)
 
     # Token usage, read whichever shape the provider reports it in (Ollama,
     # OpenAI and Anthropic each use a different one); estimated only when the
@@ -258,10 +256,38 @@ async def agent_node(state: NOVAState, config: RunnableConfig) -> Dict[str, Any]
         "messages": [response],
         "memory_context": memory_block,
         "knowledge_context": knowledge_block,
+        "turn_context": turn_context,
         "token_usage": token_usage,
         "total_tokens": total_tokens,
         "iteration_count": iteration_count,
     }
+
+
+#: Opens the turn context, so the model can tell it from the user's own words.
+TURN_CONTEXT_HEADER = "[Turn context from NOVA, not written by the user]\n"
+
+
+def turn_messages(messages: list, turn_context: str) -> list:
+    """What the model is sent: the fixed instructions, the history, the turn context.
+
+    Ollama keeps a model's KV cache and reuses it up to the first token that
+    differs from the previous request, and a chat template renders the tool
+    schemas right after the *first* system message (and some templates hoist
+    every system message there). So the first message is :data:`SYSTEM_PROMPT`
+    alone, byte for byte the same on every turn, and everything that changes
+    -- connected services, memory, recalled notes, the date and time -- goes
+    in a user-role message just before the latest user message. A new turn
+    then re-reads only the messages since the last one, not ~4k tokens of
+    instructions and tool schemas.
+    """
+    sent = [SystemMessage(content=SYSTEM_PROMPT)] + list(messages)
+    if not turn_context:
+        return sent
+    context = HumanMessage(content=TURN_CONTEXT_HEADER + turn_context)
+    for index in range(len(sent) - 1, 0, -1):
+        if isinstance(sent[index], HumanMessage):
+            return sent[:index] + [context] + sent[index:]
+    return sent + [context]
 
 
 def should_use_tools(state: NOVAState) -> Literal["tools", "__end__"]:
