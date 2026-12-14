@@ -40,3 +40,7 @@ class TaskExecution(BaseModel):
     result_summary: Optional[str] = None
     error: Optional[str] = None
     tokens_used: Optional[int] = None
+    #: The whole answer, for the inbox; ``result_summary`` is cut for the log.
+    result_text: Optional[str] = None
+    #: When the user read it in the inbox; ``None`` while unread.
+    read_at: Optional[datetime] = None

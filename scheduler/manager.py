@@ -359,9 +359,11 @@ class SchedulerManager:
                 duration_seconds=elapsed,
                 status="success",
                 result_summary=response[:2000] if response else None,
+                result_text=response or None,
                 tokens_used=result.get("total_tokens", 0),
             )
             logger.info("task executed", task_id=task_id, duration=elapsed)
+            await self._announce(execution.id, task_id, "success", response or "")
 
         except Exception as exc:
             elapsed = round(time.monotonic() - start_time, 2)
@@ -374,3 +376,26 @@ class SchedulerManager:
                 error=(str(exc) or type(exc).__name__)[:2000],
             )
             logger.error("task execution failed", task_id=task_id, error=str(exc) or type(exc).__name__)
+            from scheduler.history import explain_failure
+
+            await self._announce(execution.id, task_id, "error", explain_failure(str(exc) or type(exc).__name__))
+
+    async def _announce(self, exec_id: str, task_id: str, status: str, text: str) -> None:
+        """Tell the open interfaces a result reached the inbox. Never raises."""
+        try:
+            from api.events import publish
+
+            task = await self._store.get_task(task_id)
+            preview = " ".join(text.split())
+            if len(preview) > 120:
+                preview = preview[:119].rstrip() + "…"
+            publish({
+                "type": "inbox",
+                "id": exec_id,
+                "task_id": task_id,
+                "task_name": task.name if task else "",
+                "status": status,
+                "preview": preview,
+            })
+        except Exception as exc:  # the run is stored; a missed event is not worth failing it
+            logger.warning("inbox event not published", error=str(exc))

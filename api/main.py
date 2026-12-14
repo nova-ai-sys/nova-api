@@ -25,6 +25,7 @@ from api.routes_a2a import well_known_router as a2a_well_known_router
 from api.routes_actions import router as actions_router
 from api.routes_brain import router as brain_router
 from api.routes_projects import router as projects_router
+from api.routes_inbox import router as inbox_router
 from api.routes_connections import router as connections_router
 
 load_dotenv()
@@ -185,6 +186,7 @@ def create_app() -> FastAPI:
     application.include_router(actions_router)
     application.include_router(brain_router)
     application.include_router(projects_router)
+    application.include_router(inbox_router)
     application.include_router(a2a_router)
     # No prefix: RFC 8615 pins the Agent Card to /.well-known on the origin,
     # so this one cannot sit under /api/v1 and still be discoverable. The RPC
