@@ -10,8 +10,7 @@ Verifies:
 
 import asyncio
 from types import SimpleNamespace
-import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
@@ -129,7 +128,7 @@ async def test_background_task_emits_error_on_connect_error():
 @pytest.mark.asyncio
 async def test_session_state_persisted_after_task_completes():
     """final_state must be saved to _sessions even if nobody reads the buffer."""
-    from api.routes import _run_langgraph_task, _sessions, _STREAM_END
+    from api.routes import _run_langgraph_task, _sessions
 
     session_id = "persist-test"
     _sessions[session_id] = {
@@ -168,7 +167,7 @@ async def test_session_state_persisted_after_task_completes():
 @pytest.mark.asyncio
 async def test_session_marked_not_generating_on_error():
     """Even on error, session.is_generating must be set to False."""
-    from api.routes import _run_langgraph_task, _sessions, _STREAM_END
+    from api.routes import _run_langgraph_task, _sessions
 
     session_id = "error-persist-test"
     _sessions[session_id] = {

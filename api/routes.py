@@ -4,18 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict
 
 import httpx
 import structlog
-from fastapi import APIRouter, HTTPException, UploadFile, File, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from agent.graph import compiled_graph, run_agent_once
+from agent import actions, routing
+from agent.messages import (
+    REASONING_KEY,
+    THINK_CLOSE,
+    THINK_OPEN,
+    answer_text,
+    content_to_text,
+    last_ai_text,
+    message_reasoning,
+)
 from agent.orchestrator import get_orchestrator_graph
 from agent.llm import get_settings, list_ollama_models, reinitialize_llm
 from api.github_roadmap import RoadmapError, fetch_roadmap, get_roadmap_config
@@ -24,15 +35,7 @@ from api.schemas import (
     ChatMessage,
     ChatRequest,
     ChatResponse,
-    DocumentDeleteResponse,
-    DocumentListResponse,
-    DocumentResponse,
-    EpisodeListResponse,
-    EpisodeResponse,
-    FactListResponse,
-    FactResponse,
     HistoryResponse,
-    MemoryClearResponse,
     OllamaCatalogModel,
     OllamaCatalogResponse,
     OllamaModel,
@@ -66,7 +69,12 @@ router = APIRouter(prefix="/api/v1")
 
 # ── Session persistence helpers ─────────────────────────────────────
 
-_SESSIONS_DIR = Path(__file__).resolve().parent.parent / "data" / "sessions"
+# ``NOVA_SESSIONS_DIR`` moves the stored chats, so a second instance (a test
+# run, a demo) never writes into the chats of the one in daily use.
+_SESSIONS_DIR = Path(
+    os.getenv("NOVA_SESSIONS_DIR")
+    or Path(__file__).resolve().parent.parent / "data" / "sessions"
+)
 
 
 #: Key under which NOVA stores per-message stats in ``additional_kwargs``.
@@ -78,8 +86,95 @@ _STATS_KEY = "nova_stats"
 #: this every earlier reply loses its diagram the moment the page is reloaded.
 _RUN_KEY = "nova_run"
 
+#: Key under which a message written by NOVA itself, not by the model, says what
+#: it records (the outcome of a card: kind, status and the thing's name). The
+#: text of such a message is worded for the model; the interface reads this
+#: instead and says it to the user in their own language.
+_NOTE_KEY = "nova_note"
 
-def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None:
+
+def _answered_by() -> dict:
+    """Which model answered this turn and, if it was routed, why."""
+    from agent.llm import active_model_name
+
+    route = routing.current_route.get()
+    if route is not None:
+        return {"model": route.model, "route_reason": route.reason}
+    return {"model": active_model_name()}
+
+
+def _previous_turn_orchestrated(history: list) -> bool:
+    """Whether the last reply in ``history`` came from several agents."""
+    for msg in reversed(history):
+        if isinstance(msg, AIMessage) and _content_to_text(msg.content):
+            return bool(((msg.additional_kwargs or {}).get(_RUN_KEY) or {}).get("plan"))
+    return False
+
+
+async def _route_turn(message: str, history: list) -> routing.TurnRoute | None:
+    """Choose the light or the heavy model for a chat turn; ``None`` if routing is off.
+
+    Called after ``_enter_project``, which says whether the chat is in a project.
+    """
+    from agent import llm as llm_mod
+    from brain.service import current_project
+
+    if not llm_mod.routing_active():
+        return None
+    route, reason = routing.choose_model(
+        message,
+        in_project=bool(current_project.get()),
+        history_len=len(history),
+        previous_orchestrated=_previous_turn_orchestrated(history),
+    )
+    heavy = llm_mod.heavy_model_name()
+    light = await llm_mod.resolved_light_model() if route == "light" else ""
+    if route == "light" and not light:
+        route, reason = "heavy", "no_light_model"
+    turn = routing.TurnRoute(route, reason, light if route == "light" else heavy, heavy)
+    logger.info("turn routed", route=turn.route, reason=turn.reason, model=turn.model)
+    return turn
+
+
+async def _learn_models(route: routing.TurnRoute | None) -> None:
+    """Find out, once per model, whether the models this turn may use think.
+
+    ``/api/show`` loads nothing. Done before the turn so ``get_llm`` asks a
+    thinking model for the right ``think`` and the stream knows whether the
+    start of a reply may be reasoning (see ``_TokenStreamHandler``).
+    """
+    from agent import llm as llm_mod
+
+    names = [route.model, route.heavy_model] if route is not None else [llm_mod.active_model_name()]
+    try:
+        await llm_mod.learn_model_traits(*names)
+    except Exception:
+        logger.warning("could not read the models' capabilities", exc_info=True)
+
+
+def _heavy_route(reason: str) -> routing.TurnRoute | None:
+    """The heavy model, recorded with ``reason`` (routines, A2A); ``None`` if routing is off."""
+    from agent import llm as llm_mod
+
+    if not llm_mod.routing_active():
+        return None
+    heavy = llm_mod.heavy_model_name()
+    return routing.TurnRoute("heavy", reason, heavy, heavy)
+
+
+def _last_reasoning(messages: list) -> str:
+    """The reasoning behind the last reply with text in ``messages``."""
+    for msg in reversed(messages):
+        if isinstance(msg, HumanMessage):
+            return ""
+        if isinstance(msg, AIMessage) and answer_text(msg.content):
+            return message_reasoning(msg)
+    return ""
+
+
+def _stamp_last_ai_message(
+    state: Dict[str, Any], elapsed: float | None, reasoning_seconds: float | None = None
+) -> None:
     """Attach this turn's stats and orchestration run to its final message.
 
     The state only remembers the *latest* turn's ``token_usage``, ``plan`` and
@@ -88,12 +183,20 @@ def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None
     every earlier message as soon as a session is reloaded from disk.
     """
     for msg in reversed(state.get("messages", [])):
+        if isinstance(msg, HumanMessage):
+            # This turn wrote no answer (stopped or failed before any text):
+            # the reply above the question belongs to an earlier turn and
+            # keeps its own figures.
+            return
         if isinstance(msg, AIMessage) and _content_to_text(msg.content):
             stats: dict = {}
             if state.get("token_usage"):
                 stats["token_usage"] = state["token_usage"]
             if elapsed is not None:
                 stats["elapsed_seconds"] = elapsed
+            if reasoning_seconds is not None and message_reasoning(msg):
+                stats["reasoning_seconds"] = reasoning_seconds
+            stats.update(_answered_by())
             if stats:
                 msg.additional_kwargs[_STATS_KEY] = stats
 
@@ -106,25 +209,8 @@ def _stamp_last_ai_message(state: Dict[str, Any], elapsed: float | None) -> None
             return
 
 
-def _content_to_text(content) -> str:
-    """Flatten a LangChain message ``content`` into plain display text.
-
-    Models that emit structured content (reasoning models, MCP tool calls) set
-    ``content`` to a list of blocks — ``thinking``, ``tool_use``, ``text`` — and
-    stringifying that list leaks a Python repr into the chat. Only the ``text``
-    blocks are meant for the user; the rest is surfaced through ``tool_calls``.
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and block.get("type", "text") == "text":
-                parts.append(block.get("text", ""))
-        return "".join(parts).strip()
-    return "" if content is None else str(content)
+# Kept under its old name: tests and evals import it from here.
+_content_to_text = content_to_text
 
 
 def _serialize_message(msg) -> dict | None:
@@ -141,6 +227,12 @@ def _serialize_message(msg) -> dict | None:
         run = (msg.additional_kwargs or {}).get(_RUN_KEY)
         if run:
             data["run"] = run
+        note = (msg.additional_kwargs or {}).get(_NOTE_KEY)
+        if note:
+            data["note"] = note
+        reasoning = (msg.additional_kwargs or {}).get(REASONING_KEY)
+        if reasoning:
+            data["reasoning"] = reasoning
         return data
     if isinstance(msg, ToolMessage):
         return {
@@ -167,6 +259,10 @@ def _deserialize_message(data: dict):
             msg.additional_kwargs[_STATS_KEY] = data["stats"]
         if data.get("run"):
             msg.additional_kwargs[_RUN_KEY] = data["run"]
+        if data.get("note"):
+            msg.additional_kwargs[_NOTE_KEY] = data["note"]
+        if data.get("reasoning"):
+            msg.additional_kwargs[REASONING_KEY] = data["reasoning"]
         return msg
     if t == "tool":
         return ToolMessage(
@@ -232,11 +328,27 @@ def _serialise_task_like(value: Any) -> Any:
     return value
 
 
+#: What a session id may look like: UUIDs from the UI, "a2a:<id>" from peers.
+#: No dots or slashes, so an id can never name a file outside _SESSIONS_DIR.
+SESSION_ID_PATTERN = r"^[A-Za-z0-9_:-]{1,160}$"
+_SESSION_ID_RE = re.compile(SESSION_ID_PATTERN)
+
+
+def _session_path(session_id: str) -> Path:
+    """The session's file, or ValueError for an id that could escape the folder."""
+    if not _SESSION_ID_RE.fullmatch(session_id or ""):
+        raise ValueError(f"invalid session id: {session_id!r}")
+    path = (_SESSIONS_DIR / f"{session_id}.json").resolve()
+    if path.parent != _SESSIONS_DIR.resolve():
+        raise ValueError(f"invalid session id: {session_id!r}")
+    return path
+
+
 def _persist_session(session_id: str, session: Dict[str, Any]) -> None:
     """Save a session to a JSON file on disk."""
     try:
         _SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        path = _SESSIONS_DIR / f"{session_id}.json"
+        path = _session_path(session_id)
 
         # Preserve the original created_at across updates.
         created_at = time.time()
@@ -251,7 +363,9 @@ def _persist_session(session_id: str, session: Dict[str, Any]) -> None:
         ignore_keys = {"active_task", "response_buffer", "is_generating"}
         payload = {
             "messages": [m for m in msgs if m is not None],
-            "memory_context": session.get("memory_context", ""),
+            # Not saved: memory is rebuilt from the memory store every turn,
+            # and a copy here kept deleted facts alive in old chats.
+            "memory_context": "",
             "tool_results": session.get("tool_results", []),
             "iteration_count": session.get("iteration_count", 0),
             "total_tokens": session.get("total_tokens", 0),
@@ -272,11 +386,25 @@ def _derive_session_title(messages: list[dict]) -> str:
     """Derive a display title from the first user message of a session."""
     for m in messages:
         if m.get("type") == "human":
-            content = _content_to_text(m.get("content")).strip().replace("\n", " ")
+            content = _own_words(_content_to_text(m.get("content"))).strip().replace("\n", " ")
             if not content:
                 continue
             return content[:50] + "…" if len(content) > 50 else content
     return "New chat"
+
+
+def _own_words(message: str) -> str:
+    """What the user typed, without the text of the files attached to it.
+
+    A message with nothing typed is named after its files.
+    """
+    from brain.tools import attachments
+
+    files = attachments(message)
+    if not files:
+        return message
+    _, mark, typed = message.rpartition("\n\n[Message]\n")
+    return typed if mark and typed.strip() else ", ".join(files)
 
 
 def _list_sessions_from_disk() -> list[dict]:
@@ -313,7 +441,7 @@ def _list_sessions_from_disk() -> list[dict]:
 
 def _load_session_from_disk(session_id: str) -> Dict[str, Any] | None:
     """Load a session from its JSON file, or return None."""
-    path = _SESSIONS_DIR / f"{session_id}.json"
+    path = _session_path(session_id)
     if not path.exists():
         return None
     try:
@@ -321,7 +449,7 @@ def _load_session_from_disk(session_id: str) -> Dict[str, Any] | None:
         messages = [_deserialize_message(m) for m in data.get("messages", [])]
         result = {
             "messages": [m for m in messages if m is not None],
-            "memory_context": data.get("memory_context", ""),
+            "memory_context": "",
             "tool_results": data.get("tool_results", []),
             "iteration_count": data.get("iteration_count", 0),
             "total_tokens": data.get("total_tokens", 0),
@@ -340,7 +468,7 @@ def _load_session_from_disk(session_id: str) -> Dict[str, Any] | None:
 
 def _delete_session_from_disk(session_id: str) -> None:
     """Remove the persisted JSON file for a session."""
-    path = _SESSIONS_DIR / f"{session_id}.json"
+    path = _session_path(session_id)
     try:
         path.unlink(missing_ok=True)
     except Exception:
@@ -354,7 +482,37 @@ def _delete_session_from_disk(session_id: str) -> None:
 _sessions: Dict[str, Dict[str, Any]] = {}
 
 # Sentinel object placed into the response_buffer to signal stream end.
+#: Fire-and-forget tasks (memory extraction). asyncio holds only weak
+#: references to tasks, so one nobody references can be collected mid-run.
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
 _STREAM_END = object()
+
+
+def _rewind(messages: list, edit_from: int | None) -> list:
+    """The history up to, not including, the user's message number *edit_from*.
+
+    Editing a message replaces it: the old wording and the answers that
+    followed must not stay in the conversation. ``None``, or a position the
+    chat does not have, leaves the history whole.
+    """
+    if edit_from is None:
+        return messages
+    seen = 0
+    for index, msg in enumerate(messages):
+        if isinstance(msg, HumanMessage):
+            if seen == edit_from:
+                return messages[:index]
+            seen += 1
+    return messages
 
 
 def _sanitize_history(messages: list) -> list:
@@ -394,12 +552,29 @@ def _sanitize_history(messages: list) -> list:
     return cleaned
 
 
+def _refuse_if_generating(session: Dict[str, Any]) -> None:
+    """409 while a turn is still running on this session.
+
+    Two turns started from the same history (a double submit, a second tab)
+    each finish with their own copy, and the last to finish overwrote the
+    other's turn.
+    """
+    task = session.get("active_task")
+    if session.get("is_generating") and task is not None and not task.done():
+        raise HTTPException(
+            status_code=409,
+            detail="NOVA is still answering in this chat. Wait for it, or stop it first.",
+        )
+
+
 def _get_session(session_id: str) -> Dict[str, Any]:
     """Return the agent state for a session, creating it if needed.
 
     Tries in-memory cache first, then falls back to disk, and finally
     creates a brand-new empty session.
     """
+    if not _SESSION_ID_RE.fullmatch(session_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid session id")
     if session_id not in _sessions:
         loaded = _load_session_from_disk(session_id)
         if loaded is not None:
@@ -435,7 +610,7 @@ def _extract_response(state: Dict[str, Any]) -> ChatResponse:
                 ToolInfo(name=msg.name or "unknown", result=_content_to_text(msg.content)[:200])
             )
         if isinstance(msg, AIMessage):
-            text = _content_to_text(msg.content)
+            text = answer_text(msg.content)
             if text:
                 response_text = text
 
@@ -451,9 +626,17 @@ def _extract_response(state: Dict[str, Any]) -> ChatResponse:
 @router.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest) -> ChatResponse:
     """Send a message to the NOVA agent and get a response."""
+    actions.current_session.set(request.session_id)
+    actions.current_origin.set("chat")
+    actions.current_message.set(request.message)
+    await _enter_project(request.session_id, request.project_id)
     try:
-        state = dict(_get_session(request.session_id))
-        state["messages"] = _sanitize_history(state.get("messages", []))
+        session = _get_session(request.session_id)
+        _refuse_if_generating(session)
+        state = dict(session)
+        route = await _route_turn(request.message, state.get("messages", []))
+        routing.current_route.set(route)
+        await _learn_models(route)
         started = time.monotonic()
         updated_state = await get_orchestrator_graph().ainvoke(
             {
@@ -466,11 +649,13 @@ async def chat(request: ChatRequest) -> ChatResponse:
         _persist_session(request.session_id, updated_state)
 
         # Fire-and-forget memory extraction
-        asyncio.create_task(
+        _spawn(
             _trigger_memory_extraction(request.session_id, updated_state)
         )
 
         return _extract_response(updated_state)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Chat endpoint error")
         raise HTTPException(status_code=500, detail=str(e))
@@ -514,6 +699,10 @@ async def run_turn_for_a2a(session_id: str, message: str) -> str:
     endpoint, because what A2A needs back is the answer, not NOVA's own
     UI-shaped response envelope.
     """
+    actions.current_session.set(session_id)
+    actions.current_origin.set("a2a")
+    routing.current_route.set(_heavy_route("a2a"))
+    await _learn_models(routing.current_route.get())
     state = dict(_get_session(session_id))
     started = time.monotonic()
     updated_state = await get_orchestrator_graph().ainvoke(
@@ -527,12 +716,7 @@ async def run_turn_for_a2a(session_id: str, message: str) -> str:
     _sessions[session_id] = updated_state
     _persist_session(session_id, updated_state)
 
-    for msg in reversed(updated_state.get("messages", [])):
-        if isinstance(msg, AIMessage):
-            text = _content_to_text(msg.content)
-            if text:
-                return text
-    return "FAILED: NOVA produced no answer."
+    return last_ai_text(updated_state.get("messages", [])) or "FAILED: NOVA produced no answer."
 
 
 @router.get("/chat/history", response_model=SessionListResponse)
@@ -544,7 +728,17 @@ async def list_sessions() -> SessionListResponse:
     titles and folders).
     """
     summaries = _list_sessions_from_disk()
-    return SessionListResponse(sessions=[SessionSummary(**s) for s in summaries])
+    try:
+        from brain import projects
+
+        by_session = await projects.session_project_ids()
+    except Exception:
+        by_session = {}
+    return SessionListResponse(
+        sessions=[
+            SessionSummary(**s, project_id=by_session.get(s["session_id"])) for s in summaries
+        ]
+    )
 
 
 @router.get("/chat/history/{session_id}", response_model=HistoryResponse)
@@ -562,7 +756,9 @@ async def get_history(session_id: str) -> HistoryResponse:
         if isinstance(msg, HumanMessage):
             messages.append(ChatMessage(role="user", content=_content_to_text(msg.content)))
         elif isinstance(msg, AIMessage):
-            content = _content_to_text(msg.content)
+            # Split here too: a session saved before reasoning was taken out
+            # of replies still has it in the text.
+            content = answer_text(msg.content)
             if not content:
                 # Pure tool-call / reasoning turn: nothing for the user to read.
                 continue
@@ -578,6 +774,11 @@ async def get_history(session_id: str) -> HistoryResponse:
                 # back shows each turn's diagram rather than only the last.
                 plan=_build_task_states(run.get("plan") or [], run.get("results") or []),
                 run_id=run.get("run_id") or None,
+                note=(msg.additional_kwargs or {}).get(_NOTE_KEY),
+                model=stats.get("model"),
+                route_reason=stats.get("route_reason"),
+                reasoning=message_reasoning(msg) or None,
+                reasoning_seconds=stats.get("reasoning_seconds"),
             ))
             pending_tools = []
         elif isinstance(msg, ToolMessage):
@@ -607,12 +808,25 @@ async def get_history(session_id: str) -> HistoryResponse:
 
 
 @router.delete("/chat/history/{session_id}")
-async def clear_history(session_id: str) -> dict:
-    """Clear the conversation history for a session."""
+async def clear_history(session_id: str, forget: bool = Query(False)) -> dict:
+    """Delete a chat. With ``forget``, also what the brain learnt from it.
+
+    The interface asks every time: deleting a chat does not have to mean
+    forgetting what was said in it.
+    """
     if session_id in _sessions:
         del _sessions[session_id]
     _delete_session_from_disk(session_id)
-    return {"status": "cleared", "session_id": session_id}
+    forgotten = 0
+    try:
+        from brain import projects, writer
+
+        await projects.set_session_project(session_id, None)
+        if forget:
+            forgotten = await writer.forget_conversation(session_id)
+    except Exception:
+        logger.exception("Could not update the brain for deleted session %s", session_id)
+    return {"status": "cleared", "session_id": session_id, "forgotten_notes": forgotten}
 
 
 # ── Streaming endpoint ──────────────────────────────────────────────
@@ -620,6 +834,46 @@ async def clear_history(session_id: str) -> dict:
 def _sse(data: dict) -> str:
     """Format a dict as an SSE data line."""
     return f"data: {json.dumps(data)}\n\n"
+
+
+def _block_text(token: Any) -> str:
+    """The text of a streamed token that arrived as content blocks. Not stripped:
+    the spaces between words travel at the edges of tokens."""
+    if not isinstance(token, list):
+        return ""
+    return "".join(
+        b if isinstance(b, str) else b.get("text", "")
+        for b in token
+        if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") == "text")
+    )
+
+
+def _held_back(text: str, tag: str) -> int:
+    """Length of the longest end of ``text`` that could be the start of ``tag``."""
+    for size in range(min(len(text), len(tag) - 1), 0, -1):
+        if tag.startswith(text[-size:]):
+            return size
+    return 0
+
+
+class _StreamedCall:
+    """What one model call streamed so far, split into reasoning and answer.
+
+    ``state`` moves ``start`` → ``reasoning`` → ``answer`` (or straight to
+    ``answer``). ``maybe`` is set for a model that may be reasoning in plain
+    text (case c in ``agent.messages``): its text counts as reasoning until a
+    ``</think>`` arrives, and if none ever does it was the answer after all.
+    """
+
+    def __init__(self, maybe: bool = False) -> None:
+        self.maybe = maybe
+        self.state = "start"
+        self.pending = ""
+        self.reasoning = ""
+        self.answer = ""
+        #: The reasoning came only from the text, unannounced (no ``<think>``).
+        self.unannounced = False
+        self.closed = False
 
 
 class _TokenStreamHandler(AsyncCallbackHandler):
@@ -630,29 +884,157 @@ class _TokenStreamHandler(AsyncCallbackHandler):
     graph node uses ``ainvoke``.  This handler intercepts those calls and
     feeds them into the SSE buffer so the frontend receives tokens in
     real-time.
+
+    Reasoning never travels as a ``token``. It is sent as ``reasoning`` events:
+    the separate ``reasoning_content`` of a chunk, text inside ``<think>``, and
+    -- for a model whose template forces thinking and that was not asked to
+    think (``think`` not true) -- all text until ``</think>``. A model that can
+    think but was asked not to and whose template honours it is taken to be
+    answering from its first character; if a ``</think>`` still turns up
+    later, everything before it moves to the reasoning and a ``reset`` event
+    tells the client the corrected answer and reasoning.
     """
 
     def __init__(self, buffer: asyncio.Queue) -> None:
         self.buffer = buffer
         # Kept so a cancelled generation can still be persisted as a partial
         # assistant message instead of vanishing from the history.
-        self.tokens: list[str] = []
+        self._calls: dict[Any, _StreamedCall] = {}
+        self._reasoning_started: float | None = None
+        self._reasoning_ended: float | None = None
 
-    async def on_llm_new_token(self, token: str, **kwargs: Any) -> None:
+    # ── Which calls may be reasoning in plain text ──
+
+    async def on_chat_model_start(self, serialized: Any, messages: Any, *, run_id: Any = None, **kwargs: Any) -> None:
+        from agent.llm import model_traits
+
+        params = kwargs.get("invocation_params") or {}
+        traits = model_traits(str(params.get("model") or ""))
+        maybe = bool(traits and traits.forces_thinking and params.get("reasoning") is not True)
+        self._calls[run_id] = _StreamedCall(maybe=maybe)
+
+    async def on_llm_end(self, response: Any, *, run_id: Any = None, **kwargs: Any) -> None:
+        call = self._calls.get(run_id)
+        if call is not None:
+            await self._close(call)
+
+    # ── Tokens ──
+
+    async def on_llm_new_token(self, token: Any, **kwargs: Any) -> None:
+        call = self._calls.setdefault(kwargs.get("run_id"), _StreamedCall())
+        chunk = kwargs.get("chunk")
+        message = getattr(chunk, "message", None)
+        separate = ((getattr(message, "additional_kwargs", None) or {}).get("reasoning_content")) or ""
+        if separate:
+            await self._reason(call, separate)
+        # Gemini sends a token as a list of content blocks, not a string.
+        token = token if isinstance(token, str) else _block_text(token)
         if token:
-            self.tokens.append(token)
-            await self.buffer.put({"type": "token", "content": token})
+            await self._feed(call, token)
+
+    async def _feed(self, call: _StreamedCall, token: str) -> None:
+        text = call.pending + token
+        call.pending = ""
+        while text:
+            if call.state == "start":
+                head = text.lstrip()
+                if not head or (len(head) < len(THINK_OPEN) and THINK_OPEN.startswith(head)):
+                    call.pending = text  # could still become <think>
+                    return
+                if head.startswith(THINK_OPEN):
+                    call.state, text = "reasoning", head[len(THINK_OPEN):]
+                elif call.maybe:
+                    call.state, call.unannounced = "reasoning", True
+                else:
+                    call.state = "answer"
+                continue
+            close = text.find(THINK_CLOSE)
+            if call.state == "reasoning":
+                if close == -1:
+                    keep = _held_back(text, THINK_CLOSE)
+                    await self._reason(call, text[: len(text) - keep])
+                    call.pending = text[len(text) - keep:]
+                    return
+                await self._reason(call, text[:close])
+                call.state, call.unannounced = "answer", False
+                text = text[close + len(THINK_CLOSE):]
+                continue
+            # answer
+            if close != -1:
+                # A leaked closing tag after text already shown as the answer:
+                # that text was reasoning.
+                call.reasoning += call.answer + text[:close]
+                call.answer = ""
+                await self.buffer.put({"type": "reset", "content": "", "reasoning": self.reasoning_text})
+                text = text[close + len(THINK_CLOSE):]
+                continue
+            keep = _held_back(text, THINK_CLOSE)
+            await self._answer(call, text[: len(text) - keep])
+            call.pending = text[len(text) - keep:]
+            return
+
+    async def _reason(self, call: _StreamedCall, text: str) -> None:
+        if not text:
+            return
+        now = time.monotonic()
+        if self._reasoning_started is None:
+            self._reasoning_started = now
+        self._reasoning_ended = now
+        call.reasoning += text
+        await self.buffer.put({"type": "reasoning", "content": text})
+
+    async def _answer(self, call: _StreamedCall, text: str) -> None:
+        if not call.answer:
+            text = text.lstrip()  # the blank line after </think>
+        if text:
+            call.answer += text
+            await self.buffer.put({"type": "token", "content": text})
+
+    async def _close(self, call: _StreamedCall) -> None:
+        """The call ended: settle whatever was still undecided."""
+        if call.closed:
+            return
+        call.closed = True
+        pending, call.pending = call.pending, ""
+        if call.state == "reasoning" and call.unannounced:
+            # No </think> ever came: what looked like reasoning was the answer.
+            text = (call.reasoning + pending).strip()
+            call.reasoning, call.answer = "", text
+            await self.buffer.put({"type": "reset", "content": text, "reasoning": self.reasoning_text})
+        elif call.state == "reasoning":
+            await self._reason(call, pending)  # a <think> that never closed
+        elif pending.strip():
+            await self._answer(call, pending)
+
+    async def settle(self) -> None:
+        """Settle every call (a cancelled turn never sees ``on_llm_end``)."""
+        for call in list(self._calls.values()):
+            await self._close(call)
 
     @property
     def partial_text(self) -> str:
-        """Everything streamed so far this turn."""
-        return "".join(self.tokens)
+        """The answer streamed so far this turn."""
+        return "".join(call.answer for call in self._calls.values())
+
+    @property
+    def reasoning_text(self) -> str:
+        """The reasoning streamed so far this turn."""
+        return "\n\n".join(c.reasoning.strip() for c in self._calls.values() if c.reasoning.strip())
+
+    @property
+    def reasoning_seconds(self) -> float | None:
+        """How long the model reasoned, when it did."""
+        if self._reasoning_started is None or not self.reasoning_text:
+            return None
+        end = self._reasoning_ended or self._reasoning_started
+        return round(max(end - self._reasoning_started, 0.0), 1)
 
 
 async def _run_langgraph_task(
     session_id: str,
     input_state: Dict[str, Any],
     buffer: asyncio.Queue,
+    route: routing.TurnRoute | None = None,
 ) -> None:
     """Background task: run LangGraph and push SSE events into *buffer*.
 
@@ -665,6 +1047,14 @@ async def _run_langgraph_task(
     Always persists final_state to ``_sessions`` on completion,
     regardless of whether the SSE client is still connected.
     """
+    # This task runs in its own copy of the context, so the session set here
+    # is what any service tool called during the turn records against.
+    actions.current_session.set(session_id)
+    actions.current_origin.set("chat")
+    # The model this turn runs on; read by ``get_llm`` in every node.
+    routing.current_route.set(route)
+    last = (input_state.get("messages") or [None])[-1]
+    actions.current_message.set(content_to_text(last.content) if isinstance(last, HumanMessage) else "")
     tools_used: list[dict] = []
     final_state: Dict[str, Any] | None = None
     cancelled = False
@@ -712,7 +1102,7 @@ async def _run_langgraph_task(
                             "name": tc.get("name", "unknown"),
                         })
                 elif isinstance(msg, ToolMessage):
-                    result = str(msg.content)[:200]
+                    result = content_to_text(msg.content)[:200]
                     name = msg.name or "unknown"
                     tools_used.append({"name": name, "result": result})
                     await buffer.put({
@@ -727,13 +1117,18 @@ async def _run_langgraph_task(
         # whatever was generated and close the SSE stream cleanly.
         logger.info("generation cancelled by user for session %s", session_id)
         cancelled = True
+        await token_handler.settle()
         partial = token_handler.partial_text
         if partial:
             # Keep the text the user already saw as a real message, so a
             # reload of the chat shows the same thing the screen did.
             target = final_state if final_state is not None else input_state
+            reasoning = token_handler.reasoning_text
             target["messages"] = list(target.get("messages", [])) + [
-                AIMessage(content=partial)
+                AIMessage(
+                    content=partial,
+                    additional_kwargs={REASONING_KEY: reasoning} if reasoning else {},
+                )
             ]
             final_state = target
         await buffer.put({"type": "cancelled"})
@@ -758,7 +1153,7 @@ async def _run_langgraph_task(
 
         # Always persist final state (in-memory + disk)
         if final_state:
-            _stamp_last_ai_message(final_state, elapsed)
+            _stamp_last_ai_message(final_state, elapsed, token_handler.reasoning_seconds)
             _sessions[session_id] = {
                 **final_state,
                 "active_task": None,
@@ -770,7 +1165,7 @@ async def _run_langgraph_task(
             # Fire-and-forget memory extraction. Skipped on cancellation:
             # a half-finished turn is not worth summarising.
             if not cancelled:
-                asyncio.create_task(
+                _spawn(
                     _trigger_memory_extraction(session_id, final_state)
                 )
         else:
@@ -787,24 +1182,27 @@ async def _run_langgraph_task(
         # previous turn's answer, which the UI would then show as the reply to
         # the message that was just cancelled.
         response_text = ""
+        reasoning_text = ""
         if cancelled:
             response_text = token_handler.partial_text
+            reasoning_text = token_handler.reasoning_text
         elif final_state:
-            for msg in reversed(final_state.get("messages", [])):
-                if isinstance(msg, AIMessage) and msg.content:
-                    response_text = msg.content
-                    break
+            response_text = last_ai_text(final_state.get("messages", []))
+            reasoning_text = _last_reasoning(final_state.get("messages", [])) or token_handler.reasoning_text
 
         await buffer.put(
             {
                 "type": "done",
                 "cancelled": cancelled,
                 "response": response_text,
+                "reasoning": reasoning_text,
+                "reasoning_seconds": token_handler.reasoning_seconds if reasoning_text else None,
                 "tools_used": tools_used,
                 "token_usage": (final_state or {}).get("token_usage"),
                 "total_tokens": (final_state or {}).get("total_tokens", 0),
                 "iteration_count": (final_state or {}).get("iteration_count", 0),
                 "elapsed_seconds": elapsed,
+                **_answered_by(),
             }
         )
         await buffer.put(_STREAM_END)
@@ -820,6 +1218,9 @@ async def chat_stream(request: ChatRequest):
     and persists the final state (T005).
     """
     session = _get_session(request.session_id)
+    _refuse_if_generating(session)
+    # Set before the background task is created: it copies this context.
+    await _enter_project(request.session_id, request.project_id)
 
     input_state = dict(session)
     # Strip streaming metadata from the state passed to LangGraph
@@ -827,16 +1228,19 @@ async def chat_stream(request: ChatRequest):
     input_state.pop("response_buffer", None)
     input_state.pop("is_generating", None)
 
-    input_state["messages"] = _sanitize_history(session.get("messages", [])) + [
+    history = _rewind(session.get("messages", []), request.edit_from)
+    input_state["messages"] = _sanitize_history(history) + [
         HumanMessage(content=request.message)
     ]
     input_state["plan"] = session.get("plan", [])
     input_state["results"] = session.get("results", [])
+    route = await _route_turn(request.message, history)
+    await _learn_models(route)
 
     # Create the response buffer and background task
     buffer: asyncio.Queue = asyncio.Queue()
     task = asyncio.create_task(
-        _run_langgraph_task(request.session_id, input_state, buffer)
+        _run_langgraph_task(request.session_id, input_state, buffer, route)
     )
 
     # Store references in the session so other endpoints can inspect state
@@ -888,10 +1292,20 @@ async def stop_generation(session_id: str) -> dict:
 @router.post("/chat/title", response_model=TitleResponse)
 async def generate_title(request: TitleRequest) -> TitleResponse:
     """Generate a short chat title from the first user message."""
-    from agent.llm import get_llm
+    from agent import llm as llm_mod
 
-    model = get_llm()
-    fallback = request.message[:50] + ("…" if len(request.message) > 50 else "")
+    message = _own_words(request.message).strip() or request.message
+    fallback = message[:50] + ("…" if len(message) > 50 else "")
+
+    # With routing on, the title is the opening words, with no model call.
+    # On the light model a title prompt would replace the chat's prompt in
+    # Ollama's cache (one per model) and the next turn would re-read all the
+    # instructions and tool schemas; on the heavy one it would load a second
+    # large model next to the light one just to name the chat.
+    if llm_mod.routing_active():
+        return TitleResponse(title=fallback)
+    await _learn_models(None)
+    model = llm_mod.get_llm()
 
     if not model:
         return TitleResponse(title=fallback)
@@ -901,12 +1315,12 @@ async def generate_title(request: TitleRequest) -> TitleResponse:
             HumanMessage(
                 content=(
                     "Generate a very short title (max 6 words) for a chat that "
-                    f'starts with: "{request.message[:300]}". '
+                    f'starts with: "{message[:300]}". '
                     "Reply with ONLY the title, no quotes, no punctuation at the end."
                 )
             )
         ])
-        title = str(response.content).strip().strip('"\'')[:60]
+        title = answer_text(response.content).strip().strip('"\'')[:60]
         return TitleResponse(title=title or fallback)
     except Exception:
         logger.exception("Title generation failed")
@@ -918,7 +1332,17 @@ async def generate_title(request: TitleRequest) -> TitleResponse:
 @router.get("/settings", response_model=SettingsResponse)
 async def get_settings_endpoint() -> SettingsResponse:
     """Return current LLM settings."""
-    return SettingsResponse(**get_settings())
+    return await _settings_response()
+
+
+async def _settings_response() -> SettingsResponse:
+    """The settings, with the light model's default resolved (qwen3:4b if installed)."""
+    from agent.llm import resolved_light_model
+
+    settings = get_settings()
+    if settings["provider"] == "ollama" and not settings["light_model"]:
+        settings["light_model"] = await resolved_light_model()
+    return SettingsResponse(**settings)
 
 
 @router.put("/settings", response_model=SettingsResponse)
@@ -931,13 +1355,17 @@ async def update_settings(body: SettingsUpdate) -> SettingsResponse:
         ollama_base_url=body.ollama_base_url,
         openai_api_key=body.openai_api_key,
         anthropic_api_key=body.anthropic_api_key,
+        gemini_api_key=body.gemini_api_key,
+        routing_enabled=body.routing_enabled,
+        light_model=body.light_model,
+        heavy_model=body.heavy_model,
     )
     if not ok:
         raise HTTPException(
             status_code=400,
             detail="Failed to apply settings (check the API key / that Ollama is running)",
         )
-    return SettingsResponse(**get_settings())
+    return await _settings_response()
 
 
 # ── Ollama model listing ────────────────────────────────────────────
@@ -993,7 +1421,7 @@ async def post_ollama_pull(body: OllamaPullRequest) -> StreamingResponse:
 
 @router.post("/providers/test", response_model=ProviderTestResponse)
 async def post_provider_test(body: ProviderTestRequest) -> ProviderTestResponse:
-    """Validate an OpenAI/Anthropic API key and list available chat models."""
+    """Validate an OpenAI/Anthropic/Gemini API key and list available chat models."""
     from agent.ollama_service import list_provider_models
 
     result = await list_provider_models(body.provider, body.api_key)
@@ -1022,299 +1450,89 @@ async def get_system_metrics() -> SystemMetricsResponse:
 
 # ── Memory extraction helper ───────────────────────────────────────
 
-_MIN_MESSAGES_FOR_EXTRACTION = 4
-
-
 async def _trigger_memory_extraction(session_id: str, state: Dict[str, Any]) -> None:
-    """Extract facts and summarize the conversation for long-term memory.
+    """Hand the conversation to the brain, which writes it up once it goes quiet.
 
-    Called as a fire-and-forget task after a chat response completes.
-    Only runs when the session has >= ``_MIN_MESSAGES_FOR_EXTRACTION``
-    user+assistant messages.
+    Called after every completed turn; the brain waits for a pause, so a long
+    exchange costs one write-up rather than one per message.
     """
     try:
-        from memory import get_memory_manager
+        from brain import ledger, projects, writer
 
-        messages = state.get("messages", [])
-        # Count only user/assistant messages
-        meaningful = [
-            m for m in messages
-            if isinstance(m, (HumanMessage, AIMessage)) and getattr(m, "content", "")
+        msg_dicts = [
+            {
+                "role": "user" if isinstance(m, HumanMessage) else "assistant",
+                "content": content_to_text(m.content),
+            }
+            for m in state.get("messages", [])
+            if isinstance(m, (HumanMessage, AIMessage)) and content_to_text(m.content)
         ]
-        if len(meaningful) < _MIN_MESSAGES_FOR_EXTRACTION:
+        if len(msg_dicts) < writer.MIN_MESSAGES:
             return
-
-        mm = get_memory_manager()
-
-        # Build simple dicts for the LLM prompts
-        msg_dicts = []
-        for m in meaningful:
-            role = "user" if isinstance(m, HumanMessage) else "assistant"
-            msg_dicts.append({"role": role, "content": m.content})
-
-        # Extract and save facts
-        facts = await mm.extract_facts_from_conversation(msg_dicts)
-        if facts:
-            await mm.save_facts(facts, source_session=session_id)
-
-        # Summarize episode
-        episode_data = await mm.summarize_episode(msg_dicts, session_id)
-        if episode_data:
-            await mm.episodic.save_episode(
-                session_id=session_id,
-                summary=episode_data.get("summary", ""),
-                key_topics=episode_data.get("key_topics", []),
-                message_count=len(meaningful),
-            )
+        project = await projects.session_project(session_id)
+        # What NOVA did, from the tool calls, so the write-up records what
+        # happened rather than what the replies said would happen.
+        done = ledger.from_messages(state.get("messages", []))
+        writer.schedule(session_id, msg_dicts, project.slug if project else None, ledger=done)
     except Exception:
         logger.exception("Memory extraction failed for session %s", session_id)
 
 
-# ── Memory API routes ──────────────────────────────────────────────
-
-@router.get("/memory/facts", response_model=FactListResponse)
-async def get_memory_facts() -> FactListResponse:
-    """List all stored memory facts."""
-    try:
-        from memory import get_memory_manager
-
-        mm = get_memory_manager()
-        facts = await mm.get_all_facts()
-        return FactListResponse(
-            facts=[
-                FactResponse(
-                    id=f.id,
-                    key=f.key,
-                    value=f.value,
-                    source_session=f.source_session,
-                    confidence=f.confidence,
-                    updated_at=f.updated_at.isoformat() if f.updated_at else None,
-                )
-                for f in facts
-            ],
-            count=len(facts),
-        )
-    except Exception as e:
-        logger.warning("failed to get memory facts", error=str(e))
-        raise HTTPException(status_code=503, detail="Memory service unavailable")
-
-
-@router.delete("/memory/facts", response_model=MemoryClearResponse)
-async def clear_memory_facts() -> MemoryClearResponse:
-    """Delete all stored memory facts."""
-    try:
-        from memory import get_memory_manager
-
-        mm = get_memory_manager()
-        count = await mm.delete_all_facts()
-        return MemoryClearResponse(deleted_count=count, message=f"Deleted {count} facts")
-    except Exception as e:
-        logger.warning("failed to clear memory facts", error=str(e))
-        raise HTTPException(status_code=503, detail="Memory service unavailable")
-
-
-@router.get("/memory/episodes", response_model=EpisodeListResponse)
-async def get_memory_episodes(limit: int = 50, offset: int = 0) -> EpisodeListResponse:
-    """List episodic memory records with pagination."""
-    try:
-        from memory import get_memory_manager
-
-        mm = get_memory_manager()
-        episodes = await mm.episodic.get_all_episodes(limit=limit, offset=offset)
-        total = await mm.episodic.count_episodes()
-        return EpisodeListResponse(
-            episodes=[
-                EpisodeResponse(
-                    id=e.id,
-                    session_id=e.session_id,
-                    summary=e.summary,
-                    key_topics=e.key_topics,
-                    message_count=e.message_count,
-                    created_at=e.created_at.isoformat() if e.created_at else None,
-                )
-                for e in episodes
-            ],
-            count=total,
-        )
-    except Exception as e:
-        logger.warning("failed to get episodes", error=str(e))
-        raise HTTPException(status_code=503, detail="Memory service unavailable")
-
-
-@router.delete("/memory/episodes", response_model=MemoryClearResponse)
-async def clear_memory_episodes() -> MemoryClearResponse:
-    """Delete all episodic memory records."""
-    try:
-        from memory import get_memory_manager
-
-        mm = get_memory_manager()
-        count = await mm.episodic.delete_all_episodes()
-        return MemoryClearResponse(
-            deleted_count=count, message=f"Deleted {count} episodes"
-        )
-    except Exception as e:
-        logger.warning("failed to clear episodes", error=str(e))
-        raise HTTPException(status_code=503, detail="Memory service unavailable")
-
-
-# ── Document API routes (RAG Knowledge Base) ───────────────────────
-
-_ALLOWED_FILE_TYPES = {"pdf", "txt", "md"}
-_MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
-
-
-@router.post("/documents/upload", response_model=DocumentResponse)
-async def upload_document(file: UploadFile = File(...)) -> DocumentResponse:
-    """Upload a document to the knowledge base for RAG ingestion."""
-    import tempfile
-
-    from memory.rag.store import ChromaVectorStore
-    from memory.rag.ingestion import DocumentIngestionPipeline
-
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="No filename provided")
-
-    ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
-    if ext not in _ALLOWED_FILE_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported file type '{ext}'. Allowed: {', '.join(_ALLOWED_FILE_TYPES)}",
-        )
-
-    # Read file content to check size
-    content = await file.read()
-    if len(content) > _MAX_FILE_SIZE:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File too large ({len(content)} bytes). Max: {_MAX_FILE_SIZE} bytes (50MB)",
-        )
-
-    # Save to temp file for ingestion
-    with tempfile.NamedTemporaryFile(delete=False, suffix=f".{ext}") as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
+async def _enter_project(session_id: str, project_id: str | None) -> None:
+    """Bind the chat to its project for this request (recall and tools read it)."""
+    from brain import projects
+    from brain.service import current_project
 
     try:
-        store = ChromaVectorStore()
-        pipeline = DocumentIngestionPipeline(store)
-        doc = await pipeline.ingest(
-            file_path=tmp_path,
-            original_name=file.filename,
-            file_type=ext,
-            file_size=len(content),
-        )
-
-        if doc.status == "error":
-            raise HTTPException(
-                status_code=500,
-                detail=f"Ingestion failed: {doc.error_message}",
-            )
-
-        return DocumentResponse(
-            id=doc.id,
-            name=doc.name,
-            file_type=doc.file_type,
-            size_bytes=doc.size_bytes,
-            chunk_count=doc.chunk_count,
-            status=doc.status,
-            error_message=doc.error_message,
-            created_at=doc.created_at.isoformat() if doc.created_at else None,
-            updated_at=doc.updated_at.isoformat() if doc.updated_at else None,
-        )
-    finally:
-        import os
-        os.unlink(tmp_path)
-
-
-@router.get("/documents", response_model=DocumentListResponse)
-async def list_documents(status: str | None = Query(None)) -> DocumentListResponse:
-    """List all documents in the knowledge base."""
-    try:
-        from memory.rag.ingestion import get_documents
-
-        docs = await get_documents(status=status)
-        return DocumentListResponse(
-            documents=[
-                DocumentResponse(
-                    id=d.id,
-                    name=d.name,
-                    file_type=d.file_type,
-                    size_bytes=d.size_bytes,
-                    chunk_count=d.chunk_count,
-                    status=d.status,
-                    error_message=d.error_message,
-                    created_at=d.created_at.isoformat() if d.created_at else None,
-                    updated_at=d.updated_at.isoformat() if d.updated_at else None,
-                )
-                for d in docs
-            ],
-            count=len(docs),
-        )
-    except Exception as e:
-        logger.warning("failed to list documents", error=str(e))
-        raise HTTPException(status_code=503, detail="Knowledge base unavailable")
-
-
-@router.get("/documents/{document_id}", response_model=DocumentResponse)
-async def get_document_endpoint(document_id: str) -> DocumentResponse:
-    """Get a single document by ID."""
-    from memory.rag.ingestion import get_document
-
-    doc = await get_document(document_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Document not found")
-
-    return DocumentResponse(
-        id=doc.id,
-        name=doc.name,
-        file_type=doc.file_type,
-        size_bytes=doc.size_bytes,
-        chunk_count=doc.chunk_count,
-        status=doc.status,
-        error_message=doc.error_message,
-        created_at=doc.created_at.isoformat() if doc.created_at else None,
-        updated_at=doc.updated_at.isoformat() if doc.updated_at else None,
-    )
-
-
-@router.delete("/documents/{document_id}", response_model=DocumentDeleteResponse)
-async def delete_document_endpoint(document_id: str) -> DocumentDeleteResponse:
-    """Delete a document and its chunks from the knowledge base."""
-    from memory.rag.store import ChromaVectorStore
-    from memory.rag.ingestion import delete_document
-
-    store = ChromaVectorStore()
-    deleted = await delete_document(document_id, store)
-
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Document not found")
-
-    return DocumentDeleteResponse(
-        deleted=True, message=f"Document {document_id} deleted successfully"
-    )
+        if project_id:
+            await projects.set_session_project(session_id, project_id)
+        project = await projects.session_project(session_id)
+    except projects.ProjectNotFound:
+        raise HTTPException(status_code=404, detail="Project not found") from None
+    current_project.set(project.slug if project else None)
 
 
 # ── Scheduler API routes ───────────────────────────────────────────
+#
+# The user never writes cron. A task's "when" is a plain ``schedule`` chosen in
+# the picker, taken from a template, or read out of a sentence by
+# ``/scheduler/parse``; the old trigger fields still work for existing clients.
+# ``lang`` (en/es) only chooses the wording of ``human`` and failure reasons.
+
+from api.schemas import (  # noqa: E402  (kept with the section that uses them)
+    ScheduleParseRequest,
+    ScheduleParseResponse,
+    ScheduleTemplateListResponse,
+)
 
 
-def _task_to_response(task) -> ScheduledTaskResponse:
+def _task_to_response(task, lang: str = "en") -> ScheduledTaskResponse:
     """Convert a ScheduledTask model to a ScheduledTaskResponse."""
+    from scheduler import get_scheduler
+
+    when = get_scheduler().describe_task(task, lang)
     return ScheduledTaskResponse(
         id=task.id,
         name=task.name,
         prompt=task.prompt,
         trigger_type=task.trigger_type,
         trigger_args=task.trigger_args,
+        schedule=when["schedule"],
+        human=when["human"],
+        timezone=when["timezone"],
         enabled=task.enabled,
         created_at=task.created_at.isoformat() if task.created_at else None,
         updated_at=task.updated_at.isoformat() if task.updated_at else None,
         last_run_at=task.last_run_at.isoformat() if task.last_run_at else None,
-        next_run_at=task.next_run_at.isoformat() if task.next_run_at else None,
+        next_run=when["next_run"],
+        next_run_at=when["next_run"],
     )
 
 
-def _execution_to_response(exe) -> TaskExecutionResponse:
+def _execution_to_response(exe, lang: str = "en") -> TaskExecutionResponse:
     """Convert a TaskExecution model to a TaskExecutionResponse."""
+    from scheduler.history import describe_execution
+
     return TaskExecutionResponse(
         id=exe.id,
         task_id=exe.task_id,
@@ -1325,18 +1543,45 @@ def _execution_to_response(exe) -> TaskExecutionResponse:
         result_summary=exe.result_summary,
         error=exe.error,
         tokens_used=exe.tokens_used,
+        **describe_execution(exe.status, exe.result_summary, exe.error, lang),
     )
 
 
+@router.get("/scheduler/templates", response_model=ScheduleTemplateListResponse)
+async def list_schedule_templates(lang: str = Query(default="en")) -> ScheduleTemplateListResponse:
+    """Ready-made automations to start from. Nothing is created here."""
+    from scheduler.templates import list_templates
+
+    return ScheduleTemplateListResponse(templates=list_templates(lang))
+
+
+@router.post("/scheduler/parse", response_model=ScheduleParseResponse)
+async def parse_schedule_text(body: ScheduleParseRequest) -> Any:
+    """Read a name, a prompt and a schedule out of a sentence.
+
+    Does not create the task: the UI shows the result and the user confirms.
+    """
+    from scheduler.interpret import InterpretError, interpret
+    from scheduler.schedule import ScheduleError
+
+    try:
+        return ScheduleParseResponse(**await interpret(body.text, body.timezone, body.lang))
+    except InterpretError as exc:
+        # ``code`` is stable, for the UI to react to; ``detail`` is for the user.
+        return JSONResponse(status_code=422, content={"detail": exc.message, "code": exc.code})
+    except ScheduleError as exc:
+        return JSONResponse(status_code=422, content={"detail": str(exc), "code": "bad_timezone"})
+
+
 @router.get("/scheduler/tasks", response_model=ScheduledTaskListResponse)
-async def list_scheduled_tasks() -> ScheduledTaskListResponse:
+async def list_scheduled_tasks(lang: str = Query(default="en")) -> ScheduledTaskListResponse:
     """List all scheduled tasks."""
     try:
         from scheduler import get_scheduler
 
         tasks = await get_scheduler().list_tasks()
         return ScheduledTaskListResponse(
-            tasks=[_task_to_response(t) for t in tasks],
+            tasks=[_task_to_response(t, lang) for t in tasks],
             count=len(tasks),
         )
     except Exception as e:
@@ -1345,8 +1590,12 @@ async def list_scheduled_tasks() -> ScheduledTaskListResponse:
 
 
 @router.post("/scheduler/tasks", response_model=ScheduledTaskResponse, status_code=201)
-async def create_scheduled_task(body: ScheduledTaskCreate) -> ScheduledTaskResponse:
-    """Create a new scheduled task."""
+async def create_scheduled_task(
+    body: ScheduledTaskCreate, lang: str = Query(default="en"),
+) -> ScheduledTaskResponse:
+    """Create a new scheduled task from a schedule (or the old trigger fields)."""
+    from scheduler.schedule import ScheduleError
+
     try:
         from scheduler import get_scheduler
 
@@ -1356,37 +1605,48 @@ async def create_scheduled_task(body: ScheduledTaskCreate) -> ScheduledTaskRespo
             trigger_type=body.trigger_type,
             trigger_args=body.trigger_args,
             enabled=body.enabled,
+            schedule=body.schedule,
+            timezone=body.timezone,
         )
-        return _task_to_response(task)
+        return _task_to_response(task, lang)
+    except ScheduleError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
     except Exception as e:
         logger.warning("failed to create scheduled task", error=str(e))
         raise HTTPException(status_code=500, detail=f"Failed to create task: {e}")
 
 
 @router.get("/scheduler/tasks/{task_id}", response_model=ScheduledTaskResponse)
-async def get_scheduled_task(task_id: str) -> ScheduledTaskResponse:
+async def get_scheduled_task(task_id: str, lang: str = Query(default="en")) -> ScheduledTaskResponse:
     """Get a single scheduled task by ID."""
     from scheduler import get_scheduler
 
     task = await get_scheduler().get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Scheduled task not found")
-    return _task_to_response(task)
+    return _task_to_response(task, lang)
 
 
 @router.put("/scheduler/tasks/{task_id}", response_model=ScheduledTaskResponse)
-async def update_scheduled_task(task_id: str, body: ScheduledTaskUpdate) -> ScheduledTaskResponse:
+async def update_scheduled_task(
+    task_id: str, body: ScheduledTaskUpdate, lang: str = Query(default="en"),
+) -> ScheduledTaskResponse:
     """Update a scheduled task (partial update)."""
     from scheduler import get_scheduler
+    from scheduler.schedule import ScheduleError
 
-    fields = body.model_dump(exclude_unset=True)
+    # Fields sent as null mean "leave as it is", like fields not sent at all.
+    fields = body.model_dump(exclude_unset=True, exclude_none=True)
     if not fields:
         raise HTTPException(status_code=400, detail="No fields to update")
 
-    task = await get_scheduler().update_task(task_id, **fields)
+    try:
+        task = await get_scheduler().update_task(task_id, **fields)
+    except ScheduleError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
     if not task:
         raise HTTPException(status_code=404, detail="Scheduled task not found")
-    return _task_to_response(task)
+    return _task_to_response(task, lang)
 
 
 @router.delete("/scheduler/tasks/{task_id}")
@@ -1400,14 +1660,29 @@ async def delete_scheduled_task(task_id: str) -> dict:
     return {"deleted": True, "task_id": task_id}
 
 
+@router.post("/scheduler/tasks/{task_id}/run", status_code=202)
+async def run_scheduled_task_now(task_id: str) -> dict:
+    """Run an automation now, whatever its schedule. Returns at once; the
+    result appears in the task's run history."""
+    from scheduler import get_scheduler
+
+    outcome = await get_scheduler().run_now(task_id)
+    if outcome == "missing":
+        raise HTTPException(status_code=404, detail="Scheduled task not found")
+    if outcome == "running":
+        raise HTTPException(status_code=409, detail="This routine is already running")
+    return {"started": True, "task_id": task_id}
+
+
 @router.get("/scheduler/tasks/{task_id}/logs", response_model=TaskExecutionListResponse)
 async def get_task_execution_logs(
     task_id: str,
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     status: str | None = Query(default=None),
+    lang: str = Query(default="en"),
 ) -> TaskExecutionListResponse:
-    """Get execution logs for a scheduled task."""
+    """A task's run history, newest first: when, whether it worked, what came out."""
     from scheduler import get_scheduler
 
     scheduler = get_scheduler()
@@ -1421,7 +1696,7 @@ async def get_task_execution_logs(
         task_id, limit=limit, offset=offset, status=status,
     )
     return TaskExecutionListResponse(
-        executions=[_execution_to_response(e) for e in executions],
+        executions=[_execution_to_response(e, lang) for e in executions],
         count=len(executions),
     )
 

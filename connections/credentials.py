@@ -1,17 +1,24 @@
 """OAuth *application* credentials for each provider.
 
-These are the ``client_id`` / ``client_secret`` issued once per deployment
-when the NOVA app is registered with a provider -- not the per-user tokens
+These identify the application NOVA signs in as -- not the per-user tokens
 (those live in :mod:`connections.store`).
 
-Two sources are supported, in priority order:
+Three sources are supported, in priority order:
 
 1. the ``provider_credentials`` table, filled in from the setup wizard in the
    UI (client secrets encrypted at rest);
-2. the ``*_CLIENT_ID`` / ``*_CLIENT_SECRET`` environment variables.
+2. the ``*_CLIENT_ID`` / ``*_CLIENT_SECRET`` environment variables;
+3. NOVA's built-in *public* client (``NOVA_*_CLIENT_ID`` or the constant in
+   :mod:`connections.providers`), which has no secret at all.
 
-Storing them in the database means an operator can register a provider from
-the UI without editing ``.env`` or restarting the API.
+The first two are the "bring your own OAuth app" path and win whenever they
+are present, so an operator who registered an application keeps using it.
+The third is what makes a fresh install work with a single sign-in.
+
+A stored connection remembers which client issued its tokens, because a
+refresh token is only honoured by that same client:
+:func:`get_credentials_for_client` finds it again even after the preferred
+source has changed.
 """
 
 from __future__ import annotations
@@ -19,7 +26,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import aiosqlite
 import structlog
@@ -41,8 +48,14 @@ class ProviderCredentials:
     #: Provider-specific extras, e.g. ``{"tenant_id": "common"}`` for Microsoft
     #: or ``{"app_slug": "nova-agent"}`` for a GitHub App.
     extra: Dict[str, Any] = field(default_factory=dict)
-    #: Where the values came from: ``"database"`` or ``"environment"``.
+    #: Where the values came from: ``"database"``, ``"environment"`` or
+    #: ``"builtin"`` (NOVA's own public client).
     source: str = "database"
+
+    @property
+    def is_public(self) -> bool:
+        """True for a public client, which must never send a client secret."""
+        return not self.client_secret
 
     @property
     def tenant_id(self) -> str:
@@ -70,16 +83,35 @@ def _from_environment(provider: OAuthProvider) -> ProviderCredentials | None:
     )
 
 
-async def get_credentials(provider_id: str) -> ProviderCredentials | None:
-    """Return the OAuth app credentials for a provider, or ``None``.
-
-    Database rows win over environment variables so that credentials
-    registered from the setup wizard take effect without a restart.
-    """
-    provider = get_provider(provider_id)
-    if provider is None:
+def _builtin(provider: OAuthProvider) -> ProviderCredentials | None:
+    """NOVA's own public client for a provider, if one is registered."""
+    client_id = provider.public_client_id
+    if not client_id:
         return None
 
+    extra: Dict[str, Any] = {}
+    if provider.id == "microsoft":
+        extra["tenant_id"] = os.getenv("MICROSOFT_TENANT_ID", "common")
+    if provider.id == "github":
+        # Only meaningful when the built-in client is a GitHub App: lets the
+        # GitHub tools point the user at the page where it is installed.
+        slug = os.getenv("NOVA_GITHUB_APP_SLUG", "").strip()
+        if slug:
+            extra["app_slug"] = slug
+
+    return ProviderCredentials(
+        provider=provider.id,
+        client_id=client_id,
+        # Empty for Microsoft and GitHub by construction; for Google only the
+        # optional, non-confidential "Desktop app" secret from the environment.
+        client_secret=provider.public_client_secret,
+        extra=extra,
+        source="builtin",
+    )
+
+
+async def _from_database(provider: OAuthProvider) -> ProviderCredentials | None:
+    """Read the credentials registered from the setup wizard, if readable."""
     async with aiosqlite.connect(get_db_path()) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
@@ -89,13 +121,13 @@ async def get_credentials(provider_id: str) -> ProviderCredentials | None:
             row = await cursor.fetchone()
 
     if row is None:
-        return _from_environment(provider)
+        return None
 
     secret = decrypt(row["client_secret"])
     if secret is None:
-        # Key rotated: the stored row is unusable, fall back to the env.
+        # Key rotated: the stored row is unusable, fall back to the next source.
         logger.warning("stored client secret is unreadable", provider=provider.id)
-        return _from_environment(provider)
+        return None
 
     try:
         extra = json.loads(row["extra"]) if row["extra"] else {}
@@ -109,6 +141,80 @@ async def get_credentials(provider_id: str) -> ProviderCredentials | None:
         extra=extra,
         source="database",
     )
+
+
+async def _candidates(provider: OAuthProvider) -> List[ProviderCredentials]:
+    """Every usable set of credentials for a provider, preferred first."""
+    found = [
+        await _from_database(provider),
+        _from_environment(provider),
+        _builtin(provider),
+    ]
+    return [creds for creds in found if creds is not None]
+
+
+async def get_credentials(provider_id: str) -> ProviderCredentials | None:
+    """Return the preferred OAuth app credentials for a provider, or ``None``.
+
+    User-supplied credentials win over the built-in public client, and among
+    those database rows win over environment variables so that credentials
+    registered from the setup wizard take effect without a restart.
+    """
+    provider = get_provider(provider_id)
+    if provider is None:
+        return None
+
+    candidates = await _candidates(provider)
+    return candidates[0] if candidates else None
+
+
+async def get_credentials_for_client(
+    provider_id: str, client_id: str | None
+) -> ProviderCredentials | None:
+    """Return the credentials of the client that issued a connection's tokens.
+
+    A refresh token (and an authorisation code) is bound to the client it was
+    issued to, so the preferred source is not necessarily the right one: a
+    user who signed in through the built-in client and later registered their
+    own application still needs the built-in client to refresh.
+
+    ``client_id`` is ``None`` for connections stored before the client was
+    recorded; those could only have come from user-supplied credentials, which
+    is exactly what the preferred source resolves to for them.
+
+    Returns ``None`` when the issuing client is no longer configured -- the
+    connection cannot be refreshed and the user has to sign in again.
+    """
+    provider = get_provider(provider_id)
+    if provider is None:
+        return None
+
+    candidates = await _candidates(provider)
+    if client_id is None:
+        return candidates[0] if candidates else None
+
+    for creds in candidates:
+        if creds.client_id == client_id:
+            return creds
+    return None
+
+
+def sign_in_method(provider_id: str, creds: ProviderCredentials | None) -> str:
+    """How the UI should start a sign-in with the given credentials.
+
+    - ``"setup_required"`` -- nothing to sign in with: no built-in client and
+      no user-supplied application;
+    - ``"device"`` -- GitHub through NOVA's built-in client (device flow);
+    - ``"pkce"`` -- everything else: open the authorisation URL in a popup.
+      That includes a user-supplied application, GitHub's among them, which
+      keeps using the redirect flow it was registered for.
+    """
+    if creds is None:
+        return "setup_required"
+    provider = get_provider(provider_id)
+    if provider is not None and provider.device_code_url and creds.source == "builtin":
+        return "device"
+    return "pkce"
 
 
 async def save_credentials(

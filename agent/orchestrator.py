@@ -29,7 +29,6 @@ goes through exactly the graph NOVA used before this module existed.
 Public API
 ----------
 - ``get_orchestrator_graph()`` — the compiled runnable.
-- ``run_orchestrated_once()``  — one turn, for the CLI and tests.
 """
 
 from __future__ import annotations
@@ -42,11 +41,13 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
+from agent import routing
+from agent.messages import content_to_text
 from nova_a2a._tokens import merge_usage
 from nova_a2a.aggregator import synthesise
 from nova_a2a.executor import execute_plan
 from nova_a2a.models import Task, TaskState
-from nova_a2a.planner import build_plan, repair_plan
+from nova_a2a.planner import build_plan, repair_plan, worth_planning
 from nova_a2a.registry import available_agents
 from nova_a2a.state import OrchestratorState
 
@@ -71,7 +72,7 @@ def _last_user_message(state: OrchestratorState) -> str:
     """The text of the most recent human turn, or an empty string."""
     for message in reversed(state.get("messages", []) or []):
         if isinstance(message, HumanMessage):
-            return str(message.content or "").strip()
+            return content_to_text(message.content).strip()
     return ""
 
 
@@ -95,7 +96,7 @@ def _conversation_context(state: OrchestratorState) -> str:
             speaker = "NOVA"
         else:
             continue  # tool traffic is noise at this altitude
-        text = str(message.content or "").strip()
+        text = content_to_text(message.content).strip()
         if not text:
             continue
         lines.append(f"{speaker}: {text}")
@@ -132,6 +133,18 @@ async def planner_node(state: OrchestratorState, config: Optional[RunnableConfig
         return {"request": "", "plan": []}
 
     conversation = _conversation_context(state)
+    # Routing already read this message and found nothing in it that needs
+    # more than a quick answer (no list, no "and then", no long text). A
+    # planner call would cost a whole model call before the reply starts --
+    # most of the wait on "hola, ¿qué tal?" -- to say "no plan".
+    route = routing.current_route.get()
+    if route is not None and route.route == "light" and route.reason == "simple":
+        logger.info("planner skipped: simple turn on the light model")
+        return {"request": request, "plan": [], "conversation": conversation}
+    if not worth_planning(request):
+        logger.info("planner skipped: single-job request")
+        return {"request": request, "plan": [], "conversation": conversation}
+
     agents = await available_agents()
     plan = await build_plan(request, agents, conversation=conversation)
 
@@ -147,6 +160,10 @@ async def planner_node(state: OrchestratorState, config: Optional[RunnableConfig
     # a conversation's events is to infer where one turn ended.
     run_id = uuid.uuid4().hex[:12]
     logger.info("orchestrated run starting", run_id=run_id, tasks=len(plan))
+    # Several agents is heavy work: the workers and the merge run on the heavy
+    # model even if the message looked simple enough for the light one.
+    if routing.escalate("plan"):
+        logger.info("turn escalated to the heavy model", run_id=run_id, why="plan")
     return {
         "request": request,
         "plan": plan,
@@ -304,7 +321,20 @@ async def fallback_node(state: OrchestratorState, config: Optional[RunnableConfi
     """
     from agent.graph import get_compiled_graph
 
-    result = await get_compiled_graph().ainvoke(dict(state), config=_llm_streaming_config(config))
+    try:
+        result = await get_compiled_graph().ainvoke(
+            dict(state), config=_llm_streaming_config(config)
+        )
+    except Exception as exc:
+        # The light model failed (not installed yet, out of memory, a broken
+        # tool call): the turn is tried once more on the heavy model. A heavy
+        # or unrouted turn has nothing to fall back to and fails as before.
+        if not routing.escalate("error"):
+            raise
+        logger.warning("light model failed, retrying on the heavy model", error=str(exc))
+        result = await get_compiled_graph().ainvoke(
+            dict(state), config=_llm_streaming_config(config)
+        )
     # Only the keys the single-agent graph owns are propagated; `add_messages`
     # would duplicate the history if the whole message list were returned.
     messages = result.get("messages", [])
@@ -383,44 +413,3 @@ def reset_orchestrator_graph() -> None:
 
     _compiled_graph = None
     reset_graph_cache()
-
-
-# ── Convenience helper ───────────────────────────────────────────────
-
-
-async def run_orchestrated_once(
-    user_input: str,
-    state: Dict[str, Any] | None = None,
-) -> Dict[str, Any]:
-    """Run one orchestrated turn and return the updated state.
-
-    Mirrors :func:`agent.graph.run_agent_once` so the two are interchangeable
-    at the call site.
-
-    Args:
-        user_input: The user's message.
-        state: Previous conversation state, or ``None`` for a new session.
-
-    Returns:
-        The full updated state dictionary.
-    """
-    if state is None:
-        state = {
-            "messages": [],
-            "memory_context": "",
-            "knowledge_context": "",
-            "tool_results": [],
-            "iteration_count": 0,
-            "total_tokens": 0,
-            "token_usage": None,
-            "request": "",
-            "plan": [],
-            "results": [],
-        }
-
-    input_state = dict(state)
-    input_state["messages"] = list(state.get("messages", [])) + [
-        HumanMessage(content=user_input)
-    ]
-
-    return await get_orchestrator_graph().ainvoke(input_state)

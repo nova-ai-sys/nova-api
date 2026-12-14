@@ -1,0 +1,111 @@
+# NOVA on one machine: the API, the web UI and the code sandbox.
+#
+#   docker compose up -d        then open http://localhost:5173
+#
+# Ollama runs on the host, not in here: on a Mac a container cannot reach the
+# GPU, so a containerised Ollama would run every model on the CPU. Install it
+# natively (brew install ollama) and pull the models; the API finds it at
+# host.docker.internal. On Linux with an NVIDIA GPU, `--profile ollama` runs
+# it as a container instead (and set NOVA_DOCKER_OLLAMA_URL=http://ollama:11434).
+#
+# The UI is built from ../nova-frontend, so clone it next to this repository.
+
+name: nova
+
+services:
+  api:
+    build: .
+    image: nova-api:local
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Not ${OLLAMA_BASE_URL}: compose reads .env for interpolation, and the
+      # .env written for running natively says localhost, which inside a
+      # container is the container itself.
+      OLLAMA_BASE_URL: ${NOVA_DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}
+      CODE_EXEC_MODE: sandbox
+      NOVA_SANDBOX_URL: http://sandbox:8080
+      NOVA_WORKSPACE_DIR: /workspace
+      NOVA_SYS_DIR: /nova-sys
+      NOVA_PUBLIC_URL: ${NOVA_PUBLIC_URL:-http://localhost:5173}
+      # No keychain in a container: the encryption key lives in its own
+      # volume below, apart from data/ (see connections/crypto.py).
+      NOVA_KEYCHAIN: "off"
+      NOVA_KEY_DIR: /keys
+    # The API listens on 0.0.0.0 *inside* the container (it must, to be
+    # reached from the ui container) but publishes no port: the UI proxies it.
+    # To call it from this machine directly, publish it on loopback only:
+    # ports:
+    #   - "127.0.0.1:8000:8000"
+    volumes:
+      - ${NOVA_DATA_DIR:-./data}:/app/data
+      - keys:/keys
+      - ${NOVA_WORKSPACE:-${HOME}/NOVA}:/workspace:ro
+      # The brain: the same folder NOVA uses natively, so notes edited in
+      # Obsidian on this machine are the ones the container reads. The code
+      # sandbox does not get it.
+      - ${NOVA_SYS_DIR:-../nova-sys}:/nova-sys
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks: [default, sandbox]
+    depends_on:
+      sandbox:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ui:
+    build: ../nova-frontend
+    image: nova-frontend:local
+    ports:
+      # This machine only: NOVA has no login. To open it from a phone on the
+      # same Wi-Fi, set NOVA_UI_BIND=0.0.0.0 *and* NOVA_ALLOW_LAN=true in .env.
+      - "${NOVA_UI_BIND:-127.0.0.1}:${NOVA_UI_PORT:-5173}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Where execute_python runs. Only on the internal `sandbox` network, so it
+  # has no route to the internet or the home network; the API is the one
+  # thing that can reach it.
+  sandbox:
+    build: ./sandbox
+    image: nova-sandbox:local
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 2
+    volumes:
+      - ${NOVA_WORKSPACE:-${HOME}/NOVA}:/workspace:ro
+    networks: [sandbox]
+    restart: unless-stopped
+
+  ollama:
+    profiles: [ollama]
+    image: ollama/ollama
+    volumes:
+      - ollama:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+networks:
+  default: {}
+  sandbox:
+    internal: true
+
+volumes:
+  ollama:
+  # The token encryption key, kept apart from data/ so a copy of one does not
+  # carry the other.
+  keys:

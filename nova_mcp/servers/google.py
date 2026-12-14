@@ -11,19 +11,35 @@ Run standalone::
 from __future__ import annotations
 
 import base64
+import html
 import os
+import re
+from datetime import date, datetime, timezone, tzinfo
 from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List
+from urllib.parse import quote
 
 import structlog
 from fastmcp import FastMCP
 
 from nova_mcp.servers._common import (
+    EMPTY_IS_SUCCESS,
+    Item,
     ServiceError,
-    bullet_list,
+    account_email,
     call_api,
     event_result,
+    human_date,
+    human_datetime,
+    human_span,
+    item_list,
+    md_link,
+    parse_datetime,
+    rfc3339_bound,
+    start_of_days_ago,
     truncate,
+    user_timezone,
 )
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -39,24 +55,117 @@ _DOCS = "https://docs.googleapis.com/v1/documents"
 
 # ── Gmail ────────────────────────────────────────────────────
 
-async def google_list_emails(max_results: int = 10, query: str = "") -> str:
-    """List recent emails from the user's Gmail inbox.
+#: Gmail reads a date-only ``after:2026/12/11`` as midnight Pacific time, not
+#: the user's midnight, and models write it with dashes as often as slashes.
+#: Rewriting it to epoch seconds pins it to the user's own day.
+_GMAIL_DATE = re.compile(
+    r"\b(after|before|newer|older):(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b", re.IGNORECASE
+)
+
+
+def build_gmail_query(
+    query: str = "",
+    unread_only: bool = False,
+    newer_than_days: int = 0,
+    *,
+    tz: tzinfo | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Assemble the Gmail search for a listing, in the user's time zone."""
+    zone = tz or user_timezone()
+
+    def to_epoch(match: re.Match) -> str:
+        operator = match.group(1).lower()
+        operator = {"newer": "after", "older": "before"}.get(operator, operator)
+        year, month, day = (int(match.group(i)) for i in (2, 3, 4))
+        try:
+            midnight = datetime(year, month, day, tzinfo=zone)
+        except ValueError:
+            return match.group(0)
+        return f"{operator}:{int(midnight.timestamp())}"
+
+    parts = [_GMAIL_DATE.sub(to_epoch, (query or "").strip())] if (query or "").strip() else []
+    if unread_only and not re.search(r"\b(is|label):unread\b", query or "", re.IGNORECASE):
+        parts.append("is:unread")
+    if newer_than_days and newer_than_days > 0:
+        since = start_of_days_ago(newer_than_days, zone, now)
+        parts.append(f"after:{int(since.timestamp())}")
+    return " ".join(parts)
+
+
+def gmail_link(message_id: str, account: str = "") -> str:
+    """Web link that opens one message in Gmail, in the right signed-in account.
+
+    ``authuser`` takes the address, so the link opens in the connected account
+    even when the browser is signed in to several.
+    """
+    base = "https://mail.google.com/mail/"
+    if account:
+        base += f"?authuser={quote(account, safe='')}"
+    return f"{base}#all/{message_id}"
+
+
+def format_gmail_message(
+    detail: Dict[str, Any], account: str = "", tz: tzinfo | None = None
+) -> Item:
+    """One Gmail message as a linked line plus its ids."""
+    message_id = str(detail.get("id", ""))
+    headers = {
+        h["name"]: h["value"] for h in (detail.get("payload") or {}).get("headers", [])
+    }
+    subject = headers.get("Subject") or "(no subject)"
+    when = "?"
+    if detail.get("internalDate"):
+        when = human_datetime(
+            datetime.fromtimestamp(int(detail["internalDate"]) / 1000, timezone.utc), tz
+        )
+    elif headers.get("Date"):
+        try:
+            when = human_datetime(parsedate_to_datetime(headers["Date"]), tz)
+        except (TypeError, ValueError):
+            when = headers["Date"]
+    unread = " · unread" if "UNREAD" in (detail.get("labelIds") or []) else ""
+    snippet = truncate(html.unescape(detail.get("snippet") or ""), 120)
+    line = (
+        f"{md_link(subject, gmail_link(message_id, account) if message_id else '')} — "
+        f"from {headers.get('From', '?')} — {when}{unread}"
+    )
+    if snippet:
+        line += f" — {snippet}"
+    ref = message_id
+    if detail.get("threadId") and detail.get("threadId") != message_id:
+        ref += f" (thread {detail['threadId']})"
+    return Item(line=line, label=subject, ref=ref)
+
+
+async def google_list_emails(
+    max_results: int = 10,
+    query: str = "",
+    unread_only: bool = False,
+    newer_than_days: int = 0,
+) -> str:
+    """List emails from the user's Gmail, newest first, each with a link to open it.
 
     Args:
         max_results: How many messages to return (1-25).
-        query: Optional Gmail search query such as 'from:ana@x.com is:unread' or 'subject:invoice newer_than:7d'. Leave empty for the newest messages.
+        query: Optional Gmail search such as 'from:ana@x.com' or 'subject:invoice'. Leave empty for the newest messages.
+        unread_only: True to return only unread messages.
+        newer_than_days: Only messages from the last N days (whole days in the user's time zone, today included), e.g. 3 for "the last 3 days". 0 for no date limit.
     """
     try:
+        search = build_gmail_query(query, unread_only, newer_than_days)
         params: Dict[str, Any] = {"maxResults": max(1, min(max_results, 25))}
-        if query:
-            params["q"] = query
+        if search:
+            params["q"] = search
         listing = await call_api(PROVIDER, "GET", f"{_GMAIL}/messages", params=params)
 
         ids = [m["id"] for m in (listing or {}).get("messages", [])]
         if not ids:
-            return "No emails matched."
+            searched = f" (search: {search})" if search else ""
+            return f"No emails matched{searched}.{EMPTY_IS_SUCCESS}"
 
-        lines: List[str] = []
+        account = await account_email(PROVIDER)
+        items: List[Item] = []
         for message_id in ids:
             detail = await call_api(
                 PROVIDER,
@@ -67,17 +176,8 @@ async def google_list_emails(max_results: int = 10, query: str = "") -> str:
                     "metadataHeaders": ["From", "Subject", "Date"],
                 },
             )
-            headers = {
-                h["name"]: h["value"]
-                for h in (detail or {}).get("payload", {}).get("headers", [])
-            }
-            lines.append(
-                f"[{message_id}] {headers.get('Date', '?')} — "
-                f"from {headers.get('From', '?')} — "
-                f"{headers.get('Subject', '(no subject)')} — "
-                f"{truncate((detail or {}).get('snippet'), 120)}"
-            )
-        return bullet_list(lines, "No emails matched.")
+            items.append(format_gmail_message({"id": message_id, **(detail or {})}, account))
+        return item_list(items, "No emails matched.")
     except ServiceError as exc:
         return str(exc)
 
@@ -86,7 +186,7 @@ async def google_get_email(message_id: str) -> str:
     """Read the full body of one Gmail message.
 
     Args:
-        message_id: Id from ``google_list_emails`` (the value in brackets).
+        message_id: Message id from the ids block of ``google_list_emails``.
     """
     try:
         detail = await call_api(
@@ -152,27 +252,48 @@ async def google_send_email(to: str, subject: str, body: str, cc: str = "") -> s
 
 # ── Calendar ─────────────────────────────────────────────────
 
+def format_google_event(event: Dict[str, Any], tz: tzinfo | None = None) -> Item:
+    """One Google Calendar event as a linked line plus its id.
+
+    ``htmlLink`` is the event's page in Google Calendar — what the user should
+    click — and the id is what update/delete need.
+    """
+    title = event.get("summary") or "(no title)"
+    start, end = event.get("start") or {}, event.get("end") or {}
+    if start.get("dateTime"):
+        when = human_span(
+            parse_datetime(start["dateTime"], start.get("timeZone", "")),
+            parse_datetime(end.get("dateTime", ""), end.get("timeZone", "")),
+            tz,
+        )
+    elif start.get("date"):
+        when = f"{human_date(date.fromisoformat(start['date']))} (all day)"
+    else:
+        when = "?"
+    line = f"{md_link(title, event.get('htmlLink', ''))} — {when}"
+    if event.get("location"):
+        line += f" · {truncate(event['location'], 80)}"
+    return Item(line=line, label=title, ref=str(event.get("id", "")))
+
+
 async def google_list_calendar_events(
     max_results: int = 10, time_min: str = "", time_max: str = ""
 ) -> str:
-    """List upcoming events from the user's primary Google Calendar.
+    """List events from the user's primary Google Calendar, each with a link to open it.
 
     Args:
         max_results: How many events to return (1-25).
-        time_min: Optional RFC3339 lower bound, e.g. "2026-08-02T00:00:00Z".
-            Defaults to now.
-        time_max: Optional RFC3339 upper bound.
+        time_min: Optional lower bound: RFC3339 such as "2026-08-02T00:00:00+02:00", or a date such as "2026-08-02" for the start of that day in the user's time zone. Defaults to now.
+        time_max: Optional upper bound: RFC3339, or a date such as "2026-08-09" for the end of that day.
     """
-    from datetime import datetime, timezone
-
     params: Dict[str, Any] = {
         "maxResults": max(1, min(max_results, 25)),
         "singleEvents": "true",
         "orderBy": "startTime",
-        "timeMin": time_min or datetime.now(timezone.utc).isoformat(),
+        "timeMin": rfc3339_bound(time_min) or datetime.now(timezone.utc).isoformat(),
     }
     if time_max:
-        params["timeMax"] = time_max
+        params["timeMax"] = rfc3339_bound(time_max, end=True)
 
     try:
         data = await call_api(
@@ -181,19 +302,8 @@ async def google_list_calendar_events(
     except ServiceError as exc:
         return str(exc)
 
-    lines = []
-    for event in (data or {}).get("items", []):
-        start = event.get("start", {})
-        when = start.get("dateTime") or start.get("date") or "?"
-        location = event.get("location")
-        suffix = f" @ {location}" if location else ""
-        # The id is what google_update/delete_calendar_event need.
-        lines.append(
-            f"[{event.get('id', '?')}] {when} — "
-            f"{event.get('summary', '(no title)')}{suffix}"
-        )
-
-    return bullet_list(lines, "No upcoming events.")
+    items = [format_google_event(event) for event in (data or {}).get("items", [])]
+    return item_list(items, f"No events in this range.{EMPTY_IS_SUCCESS}")
 
 
 async def google_create_calendar_event(
@@ -255,7 +365,7 @@ async def google_update_calendar_event(
     Call google_list_calendar_events first to find the event id.
 
     Args:
-        event_id: Id of the event, shown in brackets by google_list_calendar_events.
+        event_id: Id of the event, from the ids block of google_list_calendar_events.
         summary: New title, if it should change.
         start: New start time in RFC3339, if it should change.
         end: New end time in RFC3339, if it should change.
@@ -303,7 +413,7 @@ async def google_delete_calendar_event(event_id: str) -> str:
     occurrence of a recurring event requires that occurrence's own id.
 
     Args:
-        event_id: Id of the event, shown in brackets by google_list_calendar_events.
+        event_id: Id of the event, from the ids block of google_list_calendar_events.
     """
     try:
         await call_api(
@@ -338,12 +448,18 @@ async def google_list_drive_files(query: str = "", max_results: int = 15) -> str
     except ServiceError as exc:
         return str(exc)
 
-    lines = [
-        f"{f.get('name', '?')} ({f.get('mimeType', '?').split('.')[-1]}) — "
-        f"modified {f.get('modifiedTime', '?')} — {f.get('webViewLink', '')}"
-        for f in (data or {}).get("files", [])
-    ]
-    return bullet_list(lines, "No files matched.")
+    items = []
+    for f in (data or {}).get("files", []):
+        kind = (f.get("mimeType") or "?").split(".")[-1].split("/")[-1]
+        modified = human_datetime(parse_datetime(f.get("modifiedTime", "")))
+        items.append(
+            Item(
+                line=f"{md_link(f.get('name', '?'), f.get('webViewLink', ''))} — {kind} — modified {modified}",
+                label=f.get("name", "?"),
+                ref=str(f.get("id", "")),
+            )
+        )
+    return item_list(items, f"No files matched.{EMPTY_IS_SUCCESS}")
 
 
 async def google_create_spreadsheet(title: str, sheet_name: str = "Sheet1") -> str:

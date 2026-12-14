@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 class ScheduledTask(BaseModel):
@@ -14,8 +14,13 @@ class ScheduledTask(BaseModel):
     id: str
     name: str
     prompt: str
-    trigger_type: str  # "cron" or "interval"
+    trigger_type: str  # "cron", "interval" or "date"
     trigger_args: dict[str, Any]
+    #: The plain schedule the user chose (see ``scheduler.schedule``). ``None``
+    #: for tasks created with raw trigger arguments, which still run from those.
+    schedule: Optional[dict[str, Any]] = None
+    #: IANA zone the schedule's times are in; ``None`` means the machine's zone.
+    timezone: Optional[str] = None
     enabled: bool = True
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -35,3 +40,7 @@ class TaskExecution(BaseModel):
     result_summary: Optional[str] = None
     error: Optional[str] = None
     tokens_used: Optional[int] = None
+    #: The whole answer, for the inbox; ``result_summary`` is cut for the log.
+    result_text: Optional[str] = None
+    #: When the user read it in the inbox; ``None`` while unread.
+    read_at: Optional[datetime] = None

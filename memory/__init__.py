@@ -1,51 +1,34 @@
-"""NOVA Memory subsystem.
+"""Application state in SQLite, and the brain built on top of it.
 
-Provides a singleton ``MemoryManager`` facade that wraps:
-- ``ConversationMemoryManager`` -- fact extraction and context building
-- ``EpisodicMemoryStore`` -- session summary persistence
-
-Usage::
-
-    from memory import get_memory_manager
-
-    mm = get_memory_manager()
-    context = await mm.build_memory_context()
+What NOVA remembers lives in the brain (see :mod:`brain`), as Markdown notes.
+This package keeps the small database for what is not knowledge -- projects,
+reviews -- and the keyword search the brain's index uses.
 """
 
 from __future__ import annotations
 
-from memory.conversation import ConversationMemoryManager
-from memory.episodic import EpisodicMemoryStore
+import structlog
 
-# Module-level singleton
-_manager: ConversationMemoryManager | None = None
-
-
-def get_memory_manager() -> ConversationMemoryManager:
-    """Return the global ``ConversationMemoryManager`` singleton.
-
-    Creates the instance on first call (lazy init).
-    """
-    global _manager
-    if _manager is None:
-        _manager = ConversationMemoryManager()
-    return _manager
+logger = structlog.stdlib.get_logger(__name__)
 
 
 async def init_memory() -> None:
-    """Initialize the memory subsystem (called from app lifespan).
+    """Open the database, lay out the brain and migrate any older memory.
 
-    Ensures the database tables exist and creates the manager singleton.
+    Called from the API lifespan (and by the evals).
     """
+    from brain import migrate, projects, review
+    from brain.service import get_vault
     from memory.database import init_db
 
     await init_db()
-    get_memory_manager()
+    await projects.init()
+    await review.init()
+    get_vault()
+    try:
+        await migrate.run()
+    except Exception:
+        logger.exception("moving the old memory into the brain failed")
 
 
-__all__ = [
-    "ConversationMemoryManager",
-    "EpisodicMemoryStore",
-    "get_memory_manager",
-    "init_memory",
-]
+__all__ = ["init_memory"]

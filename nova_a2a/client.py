@@ -17,8 +17,10 @@ Reference: https://a2a-protocol.org/latest/specification/#messagesend
 
 from __future__ import annotations
 
+import os
 import uuid
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -64,6 +66,26 @@ def _text_of(payload: Any) -> str:
     return ""
 
 
+def _origin(url: str) -> str:
+    parts = urlsplit(url.strip())
+    return f"{parts.scheme.lower()}://{(parts.netloc or '').lower()}"
+
+
+def _token_for(endpoint: str) -> str:
+    """The bearer token configured for this peer, or ``""``.
+
+    ``NOVA_A2A_PEER_TOKENS`` holds ``<peer URL>=<token>`` pairs, comma
+    separated, matched on scheme, host and port. A NOVA peer expects the
+    value of its own ``NOVA_A2A_TOKEN``.
+    """
+    wanted = _origin(endpoint)
+    for item in os.getenv("NOVA_A2A_PEER_TOKENS", "").split(","):
+        url, sep, token = item.strip().partition("=")
+        if sep and url and token and _origin(url) == wanted:
+            return token.strip()
+    return ""
+
+
 async def send_message(endpoint: str, text: str, context_id: str = "") -> Optional[str]:
     """Send *text* to a remote agent and return its reply.
 
@@ -98,7 +120,9 @@ async def send_message(endpoint: str, text: str, context_id: str = "") -> Option
 
     try:
         async with httpx.AsyncClient(timeout=_SEND_TIMEOUT_SECONDS) as client:
-            response = await client.post(endpoint, json=request)
+            token = _token_for(endpoint)
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            response = await client.post(endpoint, json=request, headers=headers)
             response.raise_for_status()
             payload = response.json()
     except Exception as exc:

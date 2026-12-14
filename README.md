@@ -15,32 +15,39 @@ The agent core and REST API of **Neural Orchestration & Virtual Agent**
 ## What this is
 
 The brain of NOVA: the agent loop, the multi-agent orchestrator, the tools,
-memory and RAG, the scheduler, and the API the web UI talks to.
+the brain (memory as Markdown notes), the scheduler, and the API the web UI talks to.
 
 It runs **on your own machine, against your own Ollama**. There is no hosted
 NOVA and no account to create.
 
 ## Install
 
-You need [Ollama](https://ollama.com) and [uv](https://docs.astral.sh/uv/).
+You need [Ollama](https://ollama.com) running on your machine, with a chat model
+and the embedding model pulled:
 
 ```bash
-# 1. Models
-ollama pull gemma3:4b          # chat
-ollama pull nomic-embed-text   # embeddings for RAG
-
-# 2. Configuration
-cp .env.example .env
-
-# 3. Dependencies
-make install
-
-# 4. Start it on port 8000
-make api
+ollama pull qwen3:8b            # chat
+ollama pull nomic-embed-text    # embeddings for the brain
 ```
 
-Now start [nova-frontend](https://github.com/nova-ai-sys/nova-frontend) and
-open it in your browser. This API has no interface of its own.
+**With Docker** (API, web UI and code sandbox; clone
+[nova-frontend](https://github.com/nova-ai-sys/nova-frontend) next to this repo):
+
+```bash
+cp .env.example .env
+make up                          # then open http://localhost:5173
+```
+
+**Natively**, with [uv](https://docs.astral.sh/uv/):
+
+```bash
+cp .env.example .env
+make install
+make dev                         # API on :8000 + UI on :5173, Ctrl+C stops both
+```
+
+The step-by-step guide, written for first-timers, is at
+[nova.robyn.es/docs/setup](https://nova.robyn.es/docs/setup).
 
 ## Commands
 
@@ -48,7 +55,11 @@ open it in your browser. This API has no interface of its own.
 |---------|-------------|
 | `make install` | Install dependencies |
 | `make api` | Start the API on port 8000 |
-| `make test` | Run the tests |
+| `make dev` | API and web UI natively, together (needs ../nova-frontend) |
+| `make up` / `make down` | Start / stop NOVA in containers |
+| `make logs` | Follow the containers' logs |
+| `make test` | Run the tests (the model is always mocked) |
+| `make eval` | Run the evals against your real model |
 | `make mcp` | Start NOVA's MCP server |
 | `make mcp-google` | Start the Gmail / Calendar / Drive server |
 | `make mcp-microsoft` | Start the Outlook / Calendar / OneDrive server |

@@ -1,11 +1,26 @@
-"""REST endpoints for connecting external services via OAuth 2.0.
+"""REST endpoints for connecting external services.
 
-The UI drives the flow entirely through this router:
+The UI drives every sign-in through this router.  Which of the two flows a
+provider uses is reported as ``sign_in`` by the list endpoint:
 
-1. ``POST /api/v1/connections/{provider}/authorize`` → authorization URL
+``pkce`` (Google, Microsoft, or any user-supplied application)
+
+1. ``POST /api/v1/connections/{provider}/authorize`` → authorisation URL
 2. the popup lands on ``GET /api/v1/connections/{provider}/callback``
-3. ``GET  /api/v1/connections`` → connection state for every provider
-4. ``DELETE /api/v1/connections/{provider}`` → revoke locally
+
+``device`` (GitHub through NOVA's built-in client)
+
+1. ``POST /api/v1/connections/github/device`` → a code for the user to type
+2. ``GET  /api/v1/connections/github/device/status`` → polled until it settles
+
+``setup_required`` means there is nothing to sign in with yet: no built-in
+client and no application registered by the user.
+
+Either way ``GET /api/v1/connections`` reports the resulting state and
+``DELETE /api/v1/connections/{provider}`` revokes it locally.
+
+Nothing here trusts the request for where to send the user: redirect URIs
+come from configuration, and the callback pages never redirect anywhere.
 """
 
 from __future__ import annotations
@@ -13,19 +28,26 @@ from __future__ import annotations
 import html
 import json
 
+from typing import List, Literal, Optional
+
 import structlog
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 
 from api.schemas import (
     AuthorizeUrlResponse,
-    ConnectionListResponse,
     ConnectionStatus,
     GitHubManifestResponse,
     ProviderCredentialsUpdate,
 )
-from connections import github_app
-from connections.credentials import delete_credentials, get_credentials, save_credentials
+from connections import device, github_app
+from connections.credentials import (
+    delete_credentials,
+    get_credentials,
+    save_credentials,
+    sign_in_method,
+)
 from connections.oauth import (
     OAuthError,
     build_authorize_url,
@@ -45,6 +67,48 @@ from connections.store import (
 logger = structlog.stdlib.get_logger(__name__)
 
 router = APIRouter(prefix="/api/v1/connections", tags=["connections"])
+
+
+# ── Schemas owned by this router ─────────────────────────────
+# Defined here rather than in ``api.schemas`` so the one-click sign-in can
+# evolve without touching the shared schema module.
+
+SignInMethod = Literal["pkce", "device", "setup_required"]
+
+
+class ConnectionSignInStatus(ConnectionStatus):
+    """Connection state of a provider, plus how to sign in to it."""
+
+    #: Which flow the UI should start: a popup (``pkce``), a device code
+    #: (``device``), or none until an application exists (``setup_required``).
+    sign_in: SignInMethod = "setup_required"
+
+
+class ConnectionSignInListResponse(BaseModel):
+    """Connection state for every supported provider."""
+
+    connections: List[ConnectionSignInStatus] = Field(default_factory=list)
+
+
+class DeviceCodeResponse(BaseModel):
+    """What the user needs to approve a device sign-in.
+
+    The device code itself is deliberately absent: it never leaves the API.
+    """
+
+    user_code: str
+    verification_uri: str
+    expires_in: int
+    interval: int
+
+
+class DeviceStatusResponse(BaseModel):
+    """Progress of the current device sign-in."""
+
+    status: Literal["pending", "connected", "expired", "denied"]
+    #: Short reason when the sign-in ended for a cause other than the user
+    #: declining or the code running out (for example a provider error).
+    error: Optional[str] = None
 
 
 # Copy for the pages the OAuth popup lands on.  These are rendered by the API
@@ -166,18 +230,19 @@ def _popup_result_page(title: str, message: str, ok: bool) -> HTMLResponse:
     return HTMLResponse(content=body)
 
 
-@router.get("", response_model=ConnectionListResponse)
-async def list_service_connections() -> ConnectionListResponse:
+@router.get("", response_model=ConnectionSignInListResponse)
+async def list_service_connections() -> ConnectionSignInListResponse:
     """Return the connection state of every supported provider."""
     uid = LOCAL_USER_ID
-    statuses: list[ConnectionStatus] = []
+    statuses: list[ConnectionSignInStatus] = []
 
     for provider in PROVIDERS.values():
         conn = await get_connection(provider.id, uid)
         creds = await get_credentials(provider.id)
         statuses.append(
-            ConnectionStatus(
+            ConnectionSignInStatus(
                 provider=provider.id,
+                sign_in=sign_in_method(provider.id, creds),
                 label=provider.label,
                 description=provider.description,
                 configured=creds is not None,
@@ -194,7 +259,7 @@ async def list_service_connections() -> ConnectionListResponse:
             )
         )
 
-    return ConnectionListResponse(connections=statuses)
+    return ConnectionSignInListResponse(connections=statuses)
 
 
 @router.post("/{provider_id}/authorize", response_model=AuthorizeUrlResponse)
@@ -203,15 +268,75 @@ async def authorize_provider(
     lang: str = Query("en", description="UI language for the callback page"),
 ) -> AuthorizeUrlResponse:
     """Return the provider's authorization URL for the UI to open."""
-    if get_provider(provider_id) is None:
+    provider = get_provider(provider_id)
+    if provider is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id}")
 
+    creds = await get_credentials(provider.id)
+    if sign_in_method(provider.id, creds) == "device":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{provider.label} signs in with a device code — use "
+                f"POST /api/v1/connections/{provider.id}/device"
+            ),
+        )
+
     try:
-        url, state = await build_authorize_url(provider_id, LOCAL_USER_ID, lang)
+        url, state = await build_authorize_url(provider.id, LOCAL_USER_ID, lang)
     except OAuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    return AuthorizeUrlResponse(provider=provider_id, authorize_url=url, state=state)
+    return AuthorizeUrlResponse(provider=provider.id, authorize_url=url, state=state)
+
+
+# ── Device sign-in (GitHub) ─────────────────────────────────
+
+@router.post("/github/device", response_model=DeviceCodeResponse)
+async def start_github_device_flow() -> DeviceCodeResponse:
+    """Start a GitHub device sign-in and return the code for the user to type.
+
+    The API keeps polling GitHub in the background; the UI follows along
+    through ``GET /github/device/status``.
+    """
+    creds = await get_credentials("github")
+    method = sign_in_method("github", creds)
+    if method == "setup_required":
+        raise HTTPException(
+            status_code=400,
+            detail="GitHub is not set up yet — this copy of NOVA has no built-in sign-in for it",
+        )
+    if method != "device":
+        # A user-supplied application takes precedence and signs in through
+        # the redirect flow it was registered for.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "GitHub is configured with your own application — use "
+                "POST /api/v1/connections/github/authorize"
+            ),
+        )
+
+    try:
+        started = await device.start_device_flow(
+            "github", LOCAL_USER_ID, on_connected=_rebind_service_tools
+        )
+    except device.DeviceFlowError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    return DeviceCodeResponse(
+        user_code=started.user_code,
+        verification_uri=started.verification_uri,
+        expires_in=started.expires_in,
+        interval=started.interval,
+    )
+
+
+@router.get("/github/device/status", response_model=DeviceStatusResponse)
+async def github_device_flow_status() -> DeviceStatusResponse:
+    """Report whether the device sign-in is still waiting, done or over."""
+    current = device.get_device_status("github", LOCAL_USER_ID)
+    return DeviceStatusResponse(status=current.status, error=current.error)
 
 
 # ── Application setup (operator-facing) ─────────────────────
@@ -248,15 +373,23 @@ async def set_provider_credentials(
 async def clear_provider_credentials(provider_id: str) -> dict:
     """Forget the stored application credentials for a provider.
 
-    The stored connection is dropped too: without the app credentials those
-    tokens can no longer be refreshed.
+    The connections made through that application are dropped too: without
+    its credentials their tokens can no longer be refreshed.  A connection
+    made through NOVA's built-in sign-in does not depend on them and stays.
     """
     provider = get_provider(provider_id)
     if provider is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id}")
 
+    stored = await get_credentials(provider.id)
+    removed_client = stored.client_id if stored and stored.source == "database" else None
+
     deleted = await delete_credentials(provider.id)
-    dropped = await delete_connections_for_provider(provider.id)
+    dropped = (
+        await delete_connections_for_provider(provider.id, removed_client)
+        if removed_client
+        else 0
+    )
     await _rebind_service_tools()
     return {"provider": provider.id, "deleted": deleted, "connections_dropped": dropped}
 
@@ -333,10 +466,18 @@ async def oauth_callback(
         )
 
     if error:
-        logger.warning("oauth callback returned an error", provider=provider_id, error=error)
+        # The flow is over either way: spend its state so the verifier that
+        # went with it cannot be used by a later callback.
+        if state:
+            consume_state(state)
+        # Logged as a bounded code only; the description is provider-written
+        # free text and is shown to the user, not kept.
+        logger.warning(
+            "oauth callback returned an error", provider=provider.id, error=error[:80]
+        )
         return _popup_result_page(
             _text(lang, "cancelled_title", provider=provider.label),
-            error_description or error,
+            (error_description or error)[:500],
             False,
         )
 
@@ -347,8 +488,11 @@ async def oauth_callback(
             False,
         )
 
+    # Single use: the state is gone after this line whatever happens next, so
+    # a replayed callback -- or one aimed at another provider -- finds nothing.
     pending = consume_state(state)
-    if pending is None or pending.provider != provider_id:
+    if pending is None or pending.provider != provider.id:
+        logger.warning("oauth callback with unknown state", provider=provider.id)
         return _popup_result_page(
             _text(lang, "failed_title", provider=provider.label),
             _text(lang, "expired"),
@@ -359,18 +503,30 @@ async def oauth_callback(
     lang = pending.lang
 
     try:
-        conn = await exchange_code(provider_id, code, pending.user_id)
+        conn = await exchange_code(
+            provider.id,
+            code,
+            pending.user_id,
+            code_verifier=pending.code_verifier,
+            client_id=pending.client_id,
+        )
         await save_connection(conn)
     except OAuthError as exc:
-        logger.error("oauth code exchange failed", provider=provider_id, error=str(exc))
+        logger.error("oauth code exchange failed", provider=provider.id, error=str(exc))
         return _popup_result_page(
             _text(lang, "failed_title", provider=provider.label), str(exc), False
         )
     except Exception as exc:
-        logger.exception("unexpected error during oauth callback", provider=provider_id)
+        # The type only: an arbitrary exception's text and traceback locals
+        # could carry the code, the verifier or a token.
+        logger.error(
+            "unexpected error during oauth callback",
+            provider=provider.id,
+            error=type(exc).__name__,
+        )
         return _popup_result_page(
             _text(lang, "failed_title", provider=provider.label),
-            _text(lang, "unexpected", error=str(exc)),
+            _text(lang, "unexpected", error=type(exc).__name__),
             False,
         )
 
@@ -388,10 +544,35 @@ async def oauth_callback(
 
 @router.delete("/{provider_id}")
 async def disconnect_provider(provider_id: str) -> dict:
-    """Remove the stored tokens for a provider."""
+    """Revoke NOVA's access at the provider (best effort), then delete the tokens.
+
+    The tokens are deleted here whatever the provider answers. ``revoked``
+    says whether the provider confirmed; when it did not, ``manage_url`` is
+    the page where the user can remove NOVA's access themselves.
+    """
+    provider_id = provider_id.lower()
     if get_provider(provider_id) is None:
         raise HTTPException(status_code=404, detail=f"Unknown provider: {provider_id}")
 
+    # A sign-in still waiting for approval must not reconnect behind the
+    # user's back after they asked to disconnect.
+    device.cancel_device_flow(provider_id.lower(), LOCAL_USER_ID)
+
+    from connections.revoke import revoke
+
+    try:
+        existing = await get_connection(provider_id, LOCAL_USER_ID)
+    except Exception as exc:
+        logger.warning("could not read the connection to revoke", provider=provider_id, error=type(exc).__name__)
+        existing = None
+    revocation = await revoke(existing)
+
     deleted = await delete_connection(provider_id, LOCAL_USER_ID)
     await _rebind_service_tools()
-    return {"provider": provider_id, "disconnected": deleted}
+    return {
+        "provider": provider_id,
+        "disconnected": deleted,
+        "revoked": revocation.revoked,
+        "revocation": revocation.status,
+        "manage_url": revocation.manage_url,
+    }

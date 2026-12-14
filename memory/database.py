@@ -1,7 +1,7 @@
 """Async SQLite database initialization and connection helpers.
 
-Creates tables for memory facts, episodic memory, and documents
-in ``data/nova_memory.db`` using aiosqlite.  Call ``init_db()`` once
+Opens ``data/nova_memory.db``, which holds application state that does not
+belong in the brain: projects, which project a chat is in, and reviews.  Call ``init_db()`` once
 at application startup (from ``api/main.py`` lifespan).
 
 All write operations use WAL mode for better async concurrency.
@@ -19,42 +19,14 @@ logger = structlog.stdlib.get_logger(__name__)
 
 # Default database path -- overridable via env var
 _DEFAULT_DB_PATH = os.path.join("data", "nova_memory.db")
-_db_path: str = os.getenv("MEMORY_DB_PATH", _DEFAULT_DB_PATH)
+#: Set by ``init_db(path)``; otherwise the environment is read at call time,
+#: so a test that redirects ``MEMORY_DB_PATH`` is never handed the real file.
+_db_path: str | None = None
 
-_SCHEMA_SQL = """
--- Memory facts (key-value pairs extracted from conversations)
-CREATE TABLE IF NOT EXISTS facts (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    key         TEXT    NOT NULL UNIQUE,
-    value       TEXT    NOT NULL,
-    source_session TEXT,
-    confidence  REAL    DEFAULT 1.0,
-    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- Episodic memory (session summaries)
-CREATE TABLE IF NOT EXISTS episodes (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id    TEXT    NOT NULL UNIQUE,
-    summary       TEXT    NOT NULL,
-    key_topics    TEXT,                          -- JSON array
-    message_count INTEGER DEFAULT 0,
-    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- RAG document metadata
-CREATE TABLE IF NOT EXISTS documents (
-    id            TEXT    PRIMARY KEY,           -- UUID
-    name          TEXT    NOT NULL,
-    file_type     TEXT    NOT NULL,
-    size_bytes    INTEGER NOT NULL,
-    chunk_count   INTEGER DEFAULT 0,
-    status        TEXT    NOT NULL DEFAULT 'pending',
-    error_message TEXT,
-    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-"""
+#: Tables are created by the modules that own them (``brain.projects``,
+#: ``brain.review``). The ``facts``, ``episodes`` and ``documents`` tables of
+#: earlier versions are moved into the brain by ``brain.migrate`` and dropped.
+_SCHEMA_SQL = ""
 
 
 async def init_db(db_path: str | None = None) -> None:
@@ -70,15 +42,17 @@ async def init_db(db_path: str | None = None) -> None:
     if db_path is not None:
         _db_path = db_path
 
+    path = get_db_path()
     # Ensure the parent directory exists
-    Path(_db_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
 
-    async with aiosqlite.connect(_db_path) as db:
+    async with aiosqlite.connect(path) as db:
         await db.execute("PRAGMA journal_mode=WAL;")
-        await db.executescript(_SCHEMA_SQL)
+        if _SCHEMA_SQL:
+            await db.executescript(_SCHEMA_SQL)
         await db.commit()
 
-    logger.info("memory database initialized", path=_db_path)
+    logger.info("memory database initialized", path=path)
 
 
 async def get_db() -> aiosqlite.Connection:
@@ -87,11 +61,14 @@ async def get_db() -> aiosqlite.Connection:
     Callers are responsible for closing the connection (prefer
     ``async with get_db() as db:`` pattern).
     """
-    db = await aiosqlite.connect(_db_path)
+    path = get_db_path()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    db = await aiosqlite.connect(path)
+    await db.execute("PRAGMA foreign_keys = ON;")
     db.row_factory = aiosqlite.Row
     return db
 
 
 def get_db_path() -> str:
     """Return the current database file path (useful for tests)."""
-    return _db_path
+    return _db_path or os.getenv("MEMORY_DB_PATH", _DEFAULT_DB_PATH)

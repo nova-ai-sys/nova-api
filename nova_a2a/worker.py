@@ -15,9 +15,9 @@ still hands over a :class:`~nova_a2a.models.Task` and still gets an
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
-from copy import copy
 from typing import Dict, List, Sequence
 
 import structlog
@@ -34,6 +34,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from agent.state import NOVAState
+from agent.messages import answer_text, separate_reasoning
 from nova_a2a._content import content_to_text
 from nova_a2a._tokens import collect_usage
 from nova_a2a.agents import AgentSpec
@@ -63,9 +64,22 @@ _WORKER_PROMPT = (
     "- When you are done, reply with the result itself, not a description of what "
     "you did. Be concise: your answer is consumed by another agent, not shown "
     "directly to the user.\n"
-    "- If you could not complete the task, start your reply with 'FAILED:' and "
+    "- Finding nothing is a result, not a failure. When a search or listing "
+    "ran fine and came back empty, say so plainly ('No unread emails in the "
+    "last 3 days.') — never start that with 'FAILED:'.\n"
+    "- Start your reply with 'FAILED:' only when something actually went "
+    "wrong — a service not connected, an authorisation or permission error, a "
+    "tool error or timeout, or information you needed and did not have — and "
     "state what blocked you. A clear failure is more useful than an invented "
-    "success."
+    "success.\n"
+    "- Tools list items as Markdown links, e.g. '- [Team sync](https://…) — "
+    "Thu 17 Dec 2026, 10:00'. Keep each item's link exactly as given when you "
+    "report it.\n"
+    "- Never print raw ids (event ids, message ids, the ids block a tool "
+    "returns). They are only for your own follow-up tool calls; the link is how "
+    "the user opens an item.\n"
+    "- Write dates and times in the user's language and time zone, in a human "
+    "format ('mié 17 dic, 21:45'), never as ISO or RFC timestamps."
 )
 
 _TASK_TEMPLATE = "## Your task\n{goal}"
@@ -178,6 +192,8 @@ def _build_graph(spec: AgentSpec, tools: Sequence[BaseTool]):
         model = llm.bind_tools(list(tools)) if tools else llm
         system = SystemMessage(content=_build_system_prompt(spec))
         response = await model.ainvoke([system] + list(state.get("messages", [])))
+        if isinstance(response, AIMessage):
+            separate_reasoning(response)
         return {"messages": [response]}
 
     def route(state: NOVAState) -> str:
@@ -237,6 +253,66 @@ def _format_context(artifacts: Sequence[Artifact]) -> str:
             header += "here, and state plainly what is missing rather than filling the gap.]"
         blocks.append(f"{header}\n{body}")
     return "\n\n".join(blocks)
+
+
+#: How a tool result announces an error rather than data: the codes
+#: :mod:`nova_mcp.servers._common` phrases its failures with, plus the
+#: generic shapes other tools use.
+_TOOL_ERROR = re.compile(
+    r"^\s*(NOT_CONNECTED|AUTH_EXPIRED|PERMISSION_DENIED|NOT_FOUND|APP_NOT_INSTALLED"
+    r"|ERROR\b|Could not reach|The \w+ API returned \d{3})",
+    re.IGNORECASE,
+)
+
+#: A "FAILED:" whose reason is just "there was nothing there" — in English or
+#: Spanish, the languages NOVA is used in.
+_NOTHING_FOUND = re.compile(
+    r"^\s*(no\b|none\b|nothing\b|zero\b|there (are|were|is) no\b|found no\b|"
+    r"ning[uú]n|no hay\b|no se encontr|no tienes\b|no ten[ií]as\b|sin\b|nada\b)",
+    re.IGNORECASE,
+)
+
+#: Words that make a "No …" reason a genuine blocker after all: "No Gmail
+#: account connected", "No recipient given", "No access".
+_BLOCKER_WORDS = re.compile(
+    r"connect|conectad|permission|permiso|auth|access|acceso|credential|token|"
+    r"error|unavailable|disponible|timeout|timed out|tiempo|missing|falta|"
+    r"recipient|destinatari|could not|couldn't|cannot|can't|unable|no se pudo|"
+    r"no pude|failed|fall[oó]|configured|configurad|tool\b|herramienta",
+    re.IGNORECASE,
+)
+
+
+def _tool_errors(messages: Sequence[object]) -> List[str]:
+    """The tool results in *messages* that report an error rather than data."""
+    errors = []
+    for message in messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        text = content_to_text(message.content).strip()
+        if getattr(message, "status", "success") == "error" or _TOOL_ERROR.match(text):
+            errors.append(text)
+    return errors
+
+
+def _is_empty_result(reason: str, messages: Sequence[object]) -> bool:
+    """Whether a reported failure is really a search that found nothing.
+
+    "No unread emails from the last 3 days found" is an answer: the tools ran,
+    they worked, and there was nothing there. Small models file it under
+    'FAILED:' anyway, and the task then showed as failed in the diagram, was
+    retried, and was handed to the repair planner — whose replacement task is
+    what ended up listing the very emails the "failed" one had been asked for.
+
+    Only reclassified when the evidence agrees: at least one tool actually ran,
+    none of them reported an error, and the reason reads as "none found"
+    rather than as a blocker.
+    """
+    ran_a_tool = any(isinstance(m, ToolMessage) for m in messages)
+    if not ran_a_tool or _tool_errors(messages):
+        return False
+    reason = reason.strip()
+    return bool(_NOTHING_FOUND.match(reason)) and not _BLOCKER_WORDS.search(reason)
 
 
 def _collect_token_usage(messages: Sequence[object]) -> Dict[str, int] | None:
@@ -389,7 +465,7 @@ def _salvage(messages: Sequence[object], exclude: str = "") -> str:
             text = content_to_text(message.content).strip()
             name = getattr(message, "name", "") or "tool"
         elif isinstance(message, AIMessage):
-            text = content_to_text(message.content).strip()
+            text = answer_text(message.content).strip()
             name = ""
         else:
             continue
@@ -439,7 +515,7 @@ async def _conclude_from_context(
     except Exception as exc:
         logger.warning("could not conclude after budget exhaustion", error=str(exc))
         return ""
-    return content_to_text(getattr(response, "content", "")).strip()
+    return answer_text(getattr(response, "content", "")).strip()
 
 
 async def _run_remote_task(
@@ -589,7 +665,7 @@ async def run_task(
     answer = ""
     for message in reversed(messages):
         if isinstance(message, AIMessage) and message.content:
-            text = content_to_text(message.content).strip()
+            text = answer_text(message.content).strip()
             if text:
                 answer = text
                 break
@@ -616,6 +692,12 @@ async def run_task(
     # The worker was told to flag its own failures; honouring that keeps a
     # "FAILED: no calendar connected" out of the final answer as if it were a
     # result the user asked for.
+    if answer.upper().startswith("FAILED:") and _is_empty_result(
+        answer[len("FAILED:"):], messages
+    ):
+        log.info("empty result reported as a failure, kept as a result")
+        answer = answer[len("FAILED:"):].strip()
+
     if answer.upper().startswith("FAILED:"):
         result.state = TaskState.FAILED
         result.error = answer[len("FAILED:"):].strip()

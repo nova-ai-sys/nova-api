@@ -5,15 +5,14 @@ timeout, and num_ctx parameters read from environment variables.
 """
 
 import os
-from unittest.mock import patch
 
 import httpx
 
 
 def test_llm_default_keep_alive():
-    """ChatOllama should be configured with keep_alive=-1 by default."""
+    """ChatOllama should be configured with keep_alive=300 (five idle minutes) by default."""
     from agent.llm import KEEP_ALIVE
-    assert KEEP_ALIVE == -1, f"Expected keep_alive=-1, got {KEEP_ALIVE}"
+    assert KEEP_ALIVE == 300, f"Expected keep_alive=300, got {KEEP_ALIVE}"
 
 
 def test_llm_default_timeout():
@@ -51,7 +50,7 @@ def test_build_ollama_kwargs_has_keep_alive():
     from agent.llm import _build_ollama_kwargs
     kwargs = _build_ollama_kwargs()
     assert "keep_alive" in kwargs
-    assert kwargs["keep_alive"] == -1
+    assert kwargs["keep_alive"] == 300
 
 
 def test_build_ollama_kwargs_has_timeout():

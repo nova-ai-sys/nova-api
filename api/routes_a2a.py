@@ -21,12 +21,25 @@ Two routers, mounted differently on purpose:
     reason as the card: the URL a peer reads from the card must be the URL it
     can post to.
 
+Who may send a task: a program on this same computer (a coding assistant,
+a script) needs nothing — the request must come from loopback, name a
+loopback host and carry no proxy headers, so a tunnel or a reverse proxy
+never counts as "this computer". Anything else needs a bearer token:
+``NOVA_A2A_TOKEN`` on this side, sent as ``Authorization: Bearer <token>``;
+without one set, the endpoint refuses it (403). A task runs NOVA's whole
+agent, with the user's connected accounts, so nobody may hand it work just
+by reaching the port.
+
 Only ``message/send`` is served. ``message/stream`` is the natural follow-up
 and would let a caller watch NOVA's own agents work, the way its UI does.
 """
 
 from __future__ import annotations
 
+import hmac
+from urllib.parse import urlsplit
+import os
+import re
 import uuid
 from typing import Any, Dict
 
@@ -68,6 +81,51 @@ def _text_of_message(message: Dict[str, Any]) -> str:
     return "\n".join(chunk for chunk in chunks if chunk).strip()
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+_PROXY_HEADERS = ("x-forwarded-for", "x-forwarded-host", "forwarded", "x-real-ip", "cf-connecting-ip")
+
+
+def _from_this_computer(request: Request) -> bool:
+    """Whether the caller is a program on this machine, talking to it directly.
+
+    The socket must be loopback, and so must the Host it asked for; any proxy
+    header means the request was relayed (a tunnel, a reverse proxy), and a
+    relayed request may have started anywhere.
+    """
+    peer = request.client.host if request.client else ""
+    if peer not in _LOOPBACK_HOSTS:
+        return False
+    host = urlsplit(f"//{request.headers.get('host', '')}").hostname or ""
+    if host.lower() not in _LOOPBACK_HOSTS:
+        return False
+    return not any(h in request.headers for h in _PROXY_HEADERS)
+
+
+def _check_token(request: Request) -> JSONResponse | None:
+    """``None`` when the caller may send a task, else the refusal to return."""
+    expected = os.getenv("NOVA_A2A_TOKEN", "").strip()
+    if not expected:
+        if _from_this_computer(request):
+            return None
+        return JSONResponse(
+            {"detail": "This NOVA only takes tasks from programs on its own computer. "
+                       "Set NOVA_A2A_TOKEN to accept them from elsewhere."},
+            status_code=403,
+        )
+    if _from_this_computer(request) and not request.headers.get("authorization"):
+        return None
+    scheme, _, given = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        given.strip().encode(), expected.encode()
+    ):
+        return JSONResponse(
+            {"detail": "A valid bearer token is required."},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return None
+
+
 @well_known_router.get(WELL_KNOWN_PATH, summary="NOVA's public A2A Agent Card")
 async def agent_card() -> JSONResponse:
     """Serve the Agent Card that describes this deployment.
@@ -93,6 +151,10 @@ async def a2a_rpc(request: Request) -> JSONResponse:
     ``contextId`` the protocol provides, so a peer can hold a multi-turn
     conversation without its context leaking into anyone else's.
     """
+    refusal = _check_token(request)
+    if refusal is not None:
+        return refusal
+
     try:
         payload = await request.json()
     except Exception:
@@ -112,6 +174,11 @@ async def a2a_rpc(request: Request) -> JSONResponse:
         return _rpc_error(request_id, _INVALID_REQUEST, "message has no text part")
 
     context_id = str(message.get("contextId") or uuid.uuid4().hex)
+    # The peer chooses contextId and it becomes a file name: anything outside
+    # the safe alphabet is replaced by a stable hash of itself, so the same
+    # context still maps to the same session.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", context_id):
+        context_id = uuid.uuid5(uuid.NAMESPACE_URL, context_id).hex
     session_id = f"a2a:{context_id}"
 
     # Imported here rather than at module scope: the chat routes pull in the

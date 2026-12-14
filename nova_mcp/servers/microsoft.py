@@ -11,16 +11,26 @@ Run standalone::
 from __future__ import annotations
 
 import os
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Dict
 
 import structlog
 from fastmcp import FastMCP
 
 from nova_mcp.servers._common import (
+    EMPTY_IS_SUCCESS,
+    Item,
     ServiceError,
-    bullet_list,
     call_api,
     event_result,
+    human_date,
+    human_datetime,
+    human_span,
+    item_list,
+    md_link,
+    parse_datetime,
+    rfc3339_bound,
+    start_of_days_ago,
     truncate,
 )
 
@@ -42,49 +52,88 @@ def _recipients(addresses: str) -> list[dict]:
 
 # ── Outlook mail ─────────────────────────────────────────────
 
-async def microsoft_list_emails(max_results: int = 10, search: str = "") -> str:
-    """List recent emails from the user's Outlook inbox.
+def format_outlook_message(msg: Dict[str, Any], tz: tzinfo | None = None) -> Item:
+    """One Outlook message as a linked line plus its id. ``webLink`` opens it in Outlook on the web."""
+    subject = msg.get("subject") or "(no subject)"
+    sender = ((msg.get("from") or {}).get("emailAddress") or {})
+    who = sender.get("name") or sender.get("address") or "?"
+    if sender.get("name") and sender.get("address"):
+        who = f"{sender['name']} <{sender['address']}>"
+    unread = "" if msg.get("isRead", True) else " · unread"
+    when = human_datetime(parse_datetime(msg.get("receivedDateTime", "")), tz)
+    line = f"{md_link(subject, msg.get('webLink', ''))} — from {who} — {when}{unread}"
+    preview = truncate(msg.get("bodyPreview"), 120)
+    if preview:
+        line += f" — {preview}"
+    return Item(line=line, label=subject, ref=str(msg.get("id", "")))
+
+
+async def microsoft_list_emails(
+    max_results: int = 10,
+    search: str = "",
+    unread_only: bool = False,
+    newer_than_days: int = 0,
+) -> str:
+    """List emails from the user's Outlook mailbox, newest first, each with a link to open it.
 
     Args:
         max_results: How many messages to return (1-25).
         search: Optional free-text search over the mailbox, e.g. "invoice".
+        unread_only: True to return only unread messages.
+        newer_than_days: Only messages from the last N days (whole days in the user's time zone, today included), e.g. 3 for "the last 3 days". 0 for no date limit.
     """
+    top = max(1, min(max_results, 25))
     params: Dict[str, Any] = {
-        "$top": max(1, min(max_results, 25)),
-        "$select": "id,subject,from,receivedDateTime,bodyPreview,isRead",
+        "$select": "id,subject,from,receivedDateTime,bodyPreview,isRead,webLink",
     }
+    since = start_of_days_ago(newer_than_days) if newer_than_days and newer_than_days > 0 else None
+    filters = []
+    if since is not None:
+        filters.append(
+            f"receivedDateTime ge {since.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+        )
+    if unread_only:
+        filters.append("isRead eq false")
     if search:
-        # $search and $orderby cannot be combined in Graph.
+        # Graph refuses $search together with $filter or $orderby, so the
+        # filters are applied here instead, over a wider page.
         params["$search"] = f'"{search}"'
+        params["$top"] = 25 if filters else top
     else:
+        params["$top"] = top
+        # With $orderby, Graph rejects a $filter that does not start with the
+        # ordered property ("InefficientFilter"), hence the open lower bound.
         params["$orderby"] = "receivedDateTime desc"
+        if filters and since is None:
+            filters.insert(0, "receivedDateTime ge 1900-01-01T00:00:00Z")
+        if filters:
+            params["$filter"] = " and ".join(filters)
 
     try:
         data = await call_api(PROVIDER, "GET", f"{_GRAPH}/me/messages", params=params)
     except ServiceError as exc:
         return str(exc)
 
-    lines = []
-    for msg in (data or {}).get("value", []):
-        sender = (
-            msg.get("from", {}).get("emailAddress", {}).get("address", "?")
-            if msg.get("from")
-            else "?"
-        )
-        unread = "" if msg.get("isRead", True) else " [unread]"
-        lines.append(
-            f"[{msg.get('id', '?')}] {msg.get('receivedDateTime', '?')} — "
-            f"from {sender} — {msg.get('subject', '(no subject)')}{unread} — "
-            f"{truncate(msg.get('bodyPreview'), 120)}"
-        )
-    return bullet_list(lines, "No emails matched.")
+    messages = (data or {}).get("value", [])
+    if search:
+        if unread_only:
+            messages = [m for m in messages if not m.get("isRead", True)]
+        if since is not None:
+            messages = [
+                m for m in messages
+                if (parse_datetime(m.get("receivedDateTime", "")) or since) >= since
+            ]
+        messages = messages[:top]
+
+    items = [format_outlook_message(msg) for msg in messages]
+    return item_list(items, f"No emails matched.{EMPTY_IS_SUCCESS}")
 
 
 async def microsoft_get_email(message_id: str) -> str:
     """Read the full body of one Outlook message.
 
     Args:
-        message_id: Id from ``microsoft_list_emails`` (the value in brackets).
+        message_id: Message id from the ids block of ``microsoft_list_emails``.
     """
     try:
         msg = await call_api(
@@ -144,26 +193,39 @@ async def microsoft_send_email(to: str, subject: str, body: str, cc: str = "") -
 
 # ── Calendar ─────────────────────────────────────────────────
 
+def format_outlook_event(event: Dict[str, Any], tz: tzinfo | None = None) -> Item:
+    """One Outlook event as a linked line plus its id. ``webLink`` opens it in Outlook on the web."""
+    title = event.get("subject") or "(no title)"
+    start, end = event.get("start") or {}, event.get("end") or {}
+    begins = parse_datetime(start.get("dateTime", ""), start.get("timeZone", ""))
+    if event.get("isAllDay") and begins is not None:
+        when = f"{human_date(begins.date())} (all day)"
+    else:
+        when = human_span(begins, parse_datetime(end.get("dateTime", ""), end.get("timeZone", "")), tz)
+    line = f"{md_link(title, event.get('webLink', ''))} — {when}"
+    location = (event.get("location") or {}).get("displayName")
+    if location:
+        line += f" · {truncate(location, 80)}"
+    return Item(line=line, label=title, ref=str(event.get("id", "")))
+
+
 async def microsoft_list_calendar_events(
     max_results: int = 10, start: str = "", end: str = ""
 ) -> str:
-    """List upcoming events from the user's Outlook calendar.
+    """List events from the user's Outlook calendar, each with a link to open it.
 
     Args:
         max_results: How many events to return (1-25).
-        start: Optional ISO-8601 lower bound, e.g. "2026-08-02T00:00:00Z".
-            Defaults to now.
-        end: Optional ISO-8601 upper bound. Defaults to 30 days ahead.
+        start: Optional lower bound: ISO-8601 such as "2026-08-02T00:00:00+02:00", or a date such as "2026-08-02" for the start of that day in the user's time zone. Defaults to now.
+        end: Optional upper bound: ISO-8601, or a date for the end of that day. Defaults to 30 days ahead.
     """
-    from datetime import datetime, timedelta, timezone
-
     now = datetime.now(timezone.utc)
     params = {
-        "startDateTime": start or now.isoformat(),
-        "endDateTime": end or (now + timedelta(days=30)).isoformat(),
+        "startDateTime": rfc3339_bound(start) or now.isoformat(),
+        "endDateTime": rfc3339_bound(end, end=True) or (now + timedelta(days=30)).isoformat(),
         "$top": max(1, min(max_results, 25)),
         "$orderby": "start/dateTime",
-        "$select": "id,subject,start,end,location,organizer",
+        "$select": "id,subject,start,end,location,organizer,isAllDay,webLink",
     }
 
     try:
@@ -173,18 +235,8 @@ async def microsoft_list_calendar_events(
     except ServiceError as exc:
         return str(exc)
 
-    lines = []
-    for event in (data or {}).get("value", []):
-        when = (event.get("start") or {}).get("dateTime", "?")
-        location = (event.get("location") or {}).get("displayName")
-        suffix = f" @ {location}" if location else ""
-        # The id is what microsoft_update/delete_calendar_event need.
-        lines.append(
-            f"[{event.get('id', '?')}] {when} — "
-            f"{event.get('subject', '(no title)')}{suffix}"
-        )
-
-    return bullet_list(lines, "No upcoming events.")
+    items = [format_outlook_event(event) for event in (data or {}).get("value", [])]
+    return item_list(items, f"No events in this range.{EMPTY_IS_SUCCESS}")
 
 
 async def microsoft_create_calendar_event(
@@ -248,7 +300,7 @@ async def microsoft_update_calendar_event(
     Call microsoft_list_calendar_events first to find the event id.
 
     Args:
-        event_id: Id of the event, shown in brackets by microsoft_list_calendar_events.
+        event_id: Id of the event, from the ids block of microsoft_list_calendar_events.
         subject: New title, if it should change.
         start: New start time in ISO-8601, if it should change.
         end: New end time in ISO-8601, if it should change.
@@ -290,7 +342,7 @@ async def microsoft_delete_calendar_event(event_id: str) -> str:
     Call microsoft_list_calendar_events first to find the event id.
 
     Args:
-        event_id: Id of the event, shown in brackets by microsoft_list_calendar_events.
+        event_id: Id of the event, from the ids block of microsoft_list_calendar_events.
     """
     try:
         await call_api(PROVIDER, "DELETE", f"{_GRAPH}/me/events/{event_id}")
@@ -324,15 +376,22 @@ async def microsoft_list_files(folder_path: str = "", max_results: int = 20) -> 
     except ServiceError as exc:
         return str(exc)
 
-    lines = []
+    items = []
     for item in (data or {}).get("value", []):
         kind = "folder" if "folder" in item else "file"
         size = item.get("size", 0)
-        lines.append(
-            f"{item.get('name', '?')} ({kind}, {size} bytes) — "
-            f"modified {item.get('lastModifiedDateTime', '?')}"
+        modified = human_datetime(parse_datetime(item.get("lastModifiedDateTime", "")))
+        items.append(
+            Item(
+                line=(
+                    f"{md_link(item.get('name', '?'), item.get('webUrl', ''))} — "
+                    f"{kind}, {size} bytes — modified {modified}"
+                ),
+                label=item.get("name", "?"),
+                ref=str(item.get("id", "")),
+            )
         )
-    return bullet_list(lines, "This folder is empty.")
+    return item_list(items, f"This folder is empty.{EMPTY_IS_SUCCESS}")
 
 
 # ── MCP server ───────────────────────────────────────────────

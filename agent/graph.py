@@ -84,7 +84,6 @@ def _invalidate_orchestrator() -> None:
 
 def get_tools() -> List[BaseTool]:
     """Return all tools available to the NOVA agent (local + services + MCP)."""
-    import os
 
     from tools.calculator import calculator
     from tools.datetime_tool import convert_timezone, get_current_datetime
@@ -107,11 +106,19 @@ def get_tools() -> List[BaseTool]:
     ]
 
     # Conditionally add code executor
-    if os.getenv("CODE_EXEC_MODE", "subprocess").lower() != "disabled":
-        from tools.code_executor import execute_python
-        local.append(execute_python)
+    from tools.code_executor import is_enabled, tool_for_mode
 
-    return local + _service_tools + _mcp_tools
+    if is_enabled():
+        # Its description says where the code runs in the active mode.
+        local.append(tool_for_mode())
+
+    # Cards that ask the user something in the chat. Always here so the tool
+    # node can run them; ``agent_node`` leaves them out of turns nobody is
+    # watching (see agent.chat_tools).
+    from agent.chat_tools import TOOLS as chat_tools
+    from brain.tools import TOOLS as memory_tools
+
+    return local + chat_tools + memory_tools + _service_tools + _mcp_tools
 
 
 # ── Graph construction ───────────────────────────────────────────────
@@ -247,21 +254,7 @@ def get_compiled_graph():
     return _compiled_graph
 
 
-# Keep backward-compat attribute (used by routes.py streaming)
-compiled_graph = None  # lazy sentinel
-
-
-class _GraphProxy:
-    """Proxy that always delegates to the latest compiled graph."""
-
-    def __getattr__(self, name):
-        return getattr(get_compiled_graph(), name)
-
-
-compiled_graph = _GraphProxy()
-
-
-# ── Convenience helpers (used by CLI) ────────────────────────────────
+# ── Convenience helpers (scheduler) ──────────────────────────────────
 
 async def run_agent_once(
     user_input: str,
@@ -291,5 +284,18 @@ async def run_agent_once(
         HumanMessage(content=user_input)
     ]
 
-    result = await get_compiled_graph().ainvoke(input_state)
-    return result
+    # Routines run on the heavy model: nobody is waiting, and they tend to be
+    # the longer jobs. Set here, reset on the way out, so the caller's context
+    # is left as it was.
+    from agent import llm as llm_mod
+    from agent.routing import TurnRoute, current_route
+
+    route = None
+    if llm_mod.routing_active():
+        heavy = llm_mod.heavy_model_name()
+        route = TurnRoute("heavy", "routine", heavy, heavy)
+    token = current_route.set(route)
+    try:
+        return await get_compiled_graph().ainvoke(input_state)
+    finally:
+        current_route.reset(token)

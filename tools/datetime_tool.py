@@ -5,7 +5,7 @@ and convert between time zones.
 """
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from langchain_core.tools import tool

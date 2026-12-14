@@ -1,15 +1,16 @@
 """File and directory tools for NOVA.
 
-Provides the agent with the ability to list directory contents, and
-read CSV, Excel and plain-text files using Pandas and OpenPyXL.
+Lets the agent list and read CSV, Excel and plain-text files -- inside the
+workspace folder only (see :mod:`tools.workspace`).
 """
 
 import logging
-import os
 from pathlib import Path
 
 import pandas as pd
 from langchain_core.tools import tool
+
+from tools.workspace import OutsideWorkspace, display_path, resolve_in_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,10 @@ def _check_file(path: str) -> Path | str:
 
     Returns the resolved ``Path`` on success, or an error string.
     """
-    p = Path(path).resolve()
+    try:
+        p = resolve_in_workspace(path)
+    except OutsideWorkspace as exc:
+        return f"Error: {exc}"
     if not p.exists():
         return f"Error: file '{path}' not found."
     if not p.is_file():
@@ -35,18 +39,21 @@ def _check_file(path: str) -> Path | str:
 
 @tool
 def list_directory(path: str = ".") -> str:
-    """List files and directories at the given path.
+    """List files and directories in the user's NOVA workspace folder.
 
     Args:
-        path: Directory path to list. Defaults to the current working
-            directory.
+        path: Directory to list, relative to the workspace. Defaults to the
+            workspace itself.
 
     Returns:
         A formatted listing of directory contents with type indicators
         and file sizes.
     """
     try:
-        target = Path(path).resolve()
+        try:
+            target = resolve_in_workspace(path)
+        except OutsideWorkspace as exc:
+            return f"Error: {exc}"
         if not target.exists():
             return f"Error: '{path}' does not exist."
         if not target.is_dir():
@@ -54,9 +61,9 @@ def list_directory(path: str = ".") -> str:
 
         entries = sorted(target.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))
         if not entries:
-            return f"Directory '{target}' is empty."
+            return f"Directory '{display_path(target)}' is empty."
 
-        lines = [f"Directory: {target}", f"Entries: {len(entries)}", ""]
+        lines = [f"Directory: {display_path(target)}", f"Entries: {len(entries)}", ""]
         for entry in entries:
             if entry.name.startswith("."):
                 continue

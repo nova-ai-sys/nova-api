@@ -10,7 +10,11 @@ Centralises three things every provider tool needs:
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from typing import Any, Dict, Iterable, Sequence
+from zoneinfo import ZoneInfo
 
 import httpx
 import structlog
@@ -172,6 +176,168 @@ def event_result(action: str, title: str, event_id: str, url: str) -> str:
         f"[{label}]({url}) so they can open it in one click. Never print the "
         f"raw id — it is only for your own follow-up tool calls: id={event_id}"
     )
+
+
+#: Appended to an empty listing. Without it a small model reads "nothing
+#: matched" as "the task could not be done" and reports a failure — which is
+#: how an empty inbox used to show up as a broken Mail agent.
+EMPTY_IS_SUCCESS = (
+    " This is a complete, successful result, not an error: tell the user "
+    "plainly that there are none."
+)
+
+#: Header of the block that carries ids for follow-up tool calls. Kept apart
+#: from the visible lines so the model has nothing to copy into its answer.
+IDS_HEADER = (
+    "Ids for your own follow-up tool calls only — never show them to the user:"
+)
+
+
+@dataclass(frozen=True)
+class Item:
+    """One listed thing: the line the user may see, and its id for tools."""
+
+    line: str
+    label: str = ""
+    ref: str = ""
+
+
+def item_list(items: Sequence[Item], empty: str) -> str:
+    """Render items as a Markdown list, with their ids set apart below it.
+
+    Each visible line leads with a Markdown link, so the model writes links
+    because that is what it was given. The ids the update/read/delete tools
+    need stay available, in a separate block the line itself never repeats.
+    """
+    if not items:
+        return empty
+    lines = [f"- {item.line}" for item in items]
+    refs = [f"- {item.label}: {item.ref}" for item in items if item.ref]
+    if refs:
+        lines += ["", IDS_HEADER, *refs]
+    return "\n".join(lines)
+
+
+def md_link(title: str, url: str) -> str:
+    """A Markdown link, or the bare title when there is no URL."""
+    label = " ".join((title or "").split()) or "(untitled)"
+    # Brackets in a title would end the link text early.
+    label = label.replace("[", "(").replace("]", ")")
+    if not url:
+        return label
+    return f"[{label}]({url.replace(' ', '%20').replace(')', '%29')})"
+
+
+async def account_email(provider_id: str) -> str:
+    """The address of the connected account, or ``""`` when unknown."""
+    from connections import get_connection
+    from connections.context import get_current_user
+
+    try:
+        connection = await get_connection(provider_id, get_current_user())
+    except Exception:
+        return ""
+    return (connection.account_email or "") if connection else ""
+
+
+# ── Dates in the user's time zone ────────────────────────────
+
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def user_timezone() -> tzinfo:
+    """The user's time zone. NOVA runs on the user's machine, so it is the machine's."""
+    try:
+        import tzlocal
+
+        return ZoneInfo(tzlocal.get_localzone_name())
+    except Exception:
+        return datetime.now().astimezone().tzinfo or timezone.utc
+
+
+def parse_datetime(value: str, zone_name: str = "") -> datetime | None:
+    """Parse an ISO-8601 / RFC 3339 timestamp from a provider.
+
+    Accepts a trailing ``Z`` and Graph's seven fractional digits, which
+    ``fromisoformat`` rejects. A naive value takes ``zone_name`` (Graph sends
+    the zone alongside the time), else UTC.
+    """
+    if not value:
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        try:
+            moment = moment.replace(tzinfo=ZoneInfo(zone_name) if zone_name else timezone.utc)
+        except Exception:
+            moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
+def human_date(day: date) -> str:
+    """``Thu 17 Dec 2026`` — unambiguous for the model to translate."""
+    return f"{_WEEKDAYS[day.weekday()]} {day.day} {_MONTHS[day.month - 1]} {day.year}"
+
+
+def human_datetime(moment: datetime | None, tz: tzinfo | None = None) -> str:
+    """``Thu 17 Dec 2026, 21:45`` in the user's time zone."""
+    if moment is None:
+        return "?"
+    local = moment.astimezone(tz or user_timezone())
+    return f"{human_date(local.date())}, {local:%H:%M}"
+
+
+def human_span(start: datetime | None, end: datetime | None, tz: tzinfo | None = None) -> str:
+    """A start time, with the end time appended when it falls on the same day."""
+    text = human_datetime(start, tz)
+    if start is None or end is None:
+        return text
+    zone = tz or user_timezone()
+    local_start, local_end = start.astimezone(zone), end.astimezone(zone)
+    if local_end.date() == local_start.date() and local_end > local_start:
+        return f"{text}–{local_end:%H:%M}"
+    return text
+
+
+def rfc3339_bound(value: str, tz: tzinfo | None = None, *, end: bool = False) -> str:
+    """Make a model-supplied bound acceptable to a calendar API.
+
+    A bare date becomes the start (or, for an upper bound, the end) of that day
+    in the user's time zone, and a time without an offset is read in that zone
+    too. Both used to reach the API as-is and come back as a 400.
+    """
+    text = (value or "").strip()
+    if not text:
+        return ""
+    zone = tz or user_timezone()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        day = date.fromisoformat(text)
+        if end:
+            day += timedelta(days=1)
+        return datetime(day.year, day.month, day.day, tzinfo=zone).isoformat()
+    moment = parse_datetime(text)
+    if moment is None:
+        return text
+    if not re.search(r"(Z|[+-]\d{2}:?\d{2})$", text.strip()):
+        moment = moment.replace(tzinfo=zone)
+    return moment.isoformat()
+
+
+def start_of_days_ago(days: int, tz: tzinfo | None = None, now: datetime | None = None) -> datetime:
+    """Midnight, in the user's zone, ``days`` whole days before today.
+
+    "The last 3 days" on a Monday morning means Friday, Saturday and Sunday as
+    well as today — not "since 10:00 on Friday", which is what a rolling
+    72-hour window would give.
+    """
+    zone = tz or user_timezone()
+    today = (now or datetime.now(zone)).astimezone(zone).date() - timedelta(days=max(days, 0))
+    return datetime(today.year, today.month, today.day, tzinfo=zone)
 
 
 def truncate(text: str | None, limit: int = 200) -> str:

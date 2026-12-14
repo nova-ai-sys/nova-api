@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+.venv-wsl
+__pypackages__
+data
+data.bak-*
+.env
+.env.*
+!.env.example
+**/__pycache__
+.pytest_cache
+tests
+sandbox/Dockerfile

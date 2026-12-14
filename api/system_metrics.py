@@ -143,6 +143,49 @@ def _run_nvidia_smi(binary: str) -> Optional[str]:
     return completed.stdout
 
 
+def _run_ioreg() -> Optional[str]:
+    """Ask macOS for its graphics accelerators. Needs no special permission."""
+    try:
+        done = subprocess.run(
+            ["/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
+            capture_output=True, text=True, timeout=_GPU_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _parse_ioreg(output: str) -> List[Dict[str, Any]]:
+    """Read the GPU of a Mac from ``ioreg``: load, and memory in use.
+
+    Apple Silicon shares one pool of memory between CPU and GPU, so the total
+    is the machine's memory. Temperature and power are not exposed without
+    administrator rights and stay ``None``.
+    """
+    import re
+
+    gpus: List[Dict[str, Any]] = []
+    for block in re.split(r"(?m)^\+-o ", output)[1:]:
+        load = re.search(r'"Device Utilization %"\s*=\s*(\d+)', block)
+        if load is None:
+            continue
+        name = re.search(r'"model"\s*=\s*"([^"]+)"', block)
+        used = re.search(r'"In use system memory"\s*=\s*(\d+)', block)
+        total = psutil.virtual_memory().total if psutil is not None else None
+        used_bytes = int(used.group(1)) if used else None
+        gpus.append({
+            "index": len(gpus),
+            "name": name.group(1) if name else "Apple GPU",
+            "utilization_percent": float(load.group(1)),
+            "memory_used_bytes": used_bytes,
+            "memory_total_bytes": total,
+            "memory_percent": round(used_bytes / total * 100, 1) if used_bytes is not None and total else None,
+            "temperature_celsius": None,
+            "power_watts": None,
+        })
+    return gpus
+
+
 async def _read_gpus() -> tuple[List[Dict[str, Any]], Optional[str]]:
     """Read NVIDIA GPU counters, cached for :data:`_GPU_CACHE_TTL` seconds.
 
@@ -168,6 +211,11 @@ async def _read_gpus() -> tuple[List[Dict[str, Any]], Optional[str]]:
 
         binary = shutil.which("nvidia-smi")
         if binary is None:
+            if platform.system() == "Darwin":
+                gpus = _parse_ioreg(await asyncio.to_thread(_run_ioreg) or "")
+                if gpus:
+                    _gpu_cache = (time.time(), gpus, "ioreg")
+                    return gpus, "ioreg"
             _nvidia_smi_missing = True
             return [], None
 
@@ -213,8 +261,10 @@ def _read_cpu() -> Dict[str, Any]:
         freq = psutil.cpu_freq()
         if freq is not None:
             frequency_mhz = round(freq.current, 0)
-    except (NotImplementedError, OSError, AttributeError):
-        # Common inside containers and on some ARM hosts.
+    except Exception:  # noqa: BLE001
+        # Common inside containers and on ARM hosts. On Apple Silicon psutil
+        # raises a bare SystemError, which once took every other reading down
+        # with it: a missing clock speed must not hide the CPU load.
         frequency_mhz = None
 
     return {
@@ -303,6 +353,20 @@ def _read_disks(models_dir: Optional[str]) -> List[Dict[str, Any]]:
             continue
         if partition.mountpoint in seen:
             continue
+        mountpoint = partition.mountpoint
+        if platform.system() == "Darwin":
+            # macOS splits one disk into a dozen volumes. The one people mean
+            # by "my disk" is the Data volume; "/" is a small read-only system
+            # snapshot, and the rest are boot plumbing or mounted installers.
+            if mountpoint == "/System/Volumes/Data":
+                mountpoint = "/"
+            elif (
+                mountpoint == "/"
+                or mountpoint.startswith("/System/Volumes/")
+                or mountpoint == "/Volumes/Recovery"
+                or "ro" in opts.split(",")
+            ):
+                continue
 
         try:
             usage = psutil.disk_usage(partition.mountpoint)
@@ -310,19 +374,20 @@ def _read_disks(models_dir: Optional[str]) -> List[Dict[str, Any]]:
             continue
 
         seen.add(partition.mountpoint)
+        seen.add(mountpoint)
         holds_models = bool(
-            models_drive and partition.mountpoint.upper().startswith(models_drive)
+            models_drive and mountpoint.upper().startswith(models_drive)
         ) or bool(
             models_dir
             and os.name != "nt"
-            and models_dir.startswith(partition.mountpoint)
-            and partition.mountpoint != "/"
+            and models_dir.startswith(mountpoint)
+            and mountpoint != "/"
         )
 
         disks.append(
             {
                 "device": partition.device,
-                "mountpoint": partition.mountpoint,
+                "mountpoint": mountpoint,
                 "fstype": partition.fstype,
                 "total_bytes": usage.total,
                 "used_bytes": usage.used,
@@ -467,17 +532,23 @@ async def collect_metrics() -> Dict[str, Any]:
     uptime: Optional[float] = None
     models_dir: Optional[str] = None
 
-    try:
-        cpu = _read_cpu()
-        memory = _read_memory()
-        swap = _read_swap()
-        models_dir = models_path()
-        disks = _read_disks(models_dir)
-        disk_io, network = _read_throughput()
-        uptime = round(timestamp - psutil.boot_time(), 0)
-    except Exception as exc:  # noqa: BLE001 - a monitor must never take the API down
-        logger.warning("failed to read host counters", error=str(exc))
-        error = str(exc)
+    def attempt(name: str, read: Any, default: Any = None) -> Any:
+        """One reading; a failure costs that reading only, never the others."""
+        nonlocal error
+        try:
+            return read()
+        except Exception as exc:  # noqa: BLE001 - a monitor must never take the API down
+            logger.warning("failed to read host counter", counter=name, error=str(exc))
+            error = error or f"{name}: {exc}"
+            return default
+
+    cpu = attempt("cpu", _read_cpu)
+    memory = attempt("memory", _read_memory)
+    swap = attempt("swap", _read_swap)
+    models_dir = attempt("models_path", models_path)
+    disks = attempt("disks", lambda: _read_disks(models_dir), [])
+    disk_io, network = attempt("throughput", _read_throughput, (None, None))
+    uptime = attempt("uptime", lambda: round(timestamp - psutil.boot_time(), 0))
 
     try:
         gpus, gpu_backend = await _read_gpus()

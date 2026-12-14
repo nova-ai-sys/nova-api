@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -25,6 +24,8 @@ def connections_db(tmp_path, monkeypatch):
     for provider in ("GOOGLE", "MICROSOFT", "GITHUB"):
         monkeypatch.delenv(f"{provider}_CLIENT_ID", raising=False)
         monkeypatch.delenv(f"{provider}_CLIENT_SECRET", raising=False)
+        monkeypatch.delenv(f"NOVA_{provider}_CLIENT_ID", raising=False)
+        monkeypatch.delenv(f"NOVA_{provider}_CLIENT_SECRET", raising=False)
     monkeypatch.setattr(crypto, "_fernet", None)
     yield
     monkeypatch.setattr(crypto, "_fernet", None)

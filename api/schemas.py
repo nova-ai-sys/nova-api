@@ -11,7 +11,24 @@ class ChatRequest(BaseModel):
     """Incoming chat message from the client."""
 
     message: str = Field(..., min_length=1, description="User message text")
-    session_id: str = Field(default="default", description="Session identifier")
+    session_id: str = Field(
+        default="default",
+        pattern=r"^[A-Za-z0-9_:-]{1,160}$",
+        description="Session identifier: letters, digits, '_', '-' and ':' only",
+    )
+    project_id: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Project this chat belongs to; omitted keeps the chat where it is",
+    )
+    edit_from: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Position, among the user's messages, of the one this message replaces: "
+            "it and everything after it are dropped first. Omitted adds to the chat."
+        ),
+    )
 
 
 class ToolInfo(BaseModel):
@@ -56,9 +73,19 @@ class ChatMessage(BaseModel):
     elapsed_seconds: Optional[float] = None
     #: The orchestrator plan that produced this reply, if it was orchestrated.
     plan: List[A2ATaskState] = Field(default_factory=list)
+    #: Set on a message NOVA wrote itself to record the outcome of a card
+    #: (``kind``, ``status``, ``name``): the interface words it for the user.
+    note: Optional[Dict[str, Any]] = None
     #: Identifier of the orchestrated turn behind this reply, for correlating
     #: it with the logs and events that run emitted.
     run_id: Optional[str] = None
+    #: The model that wrote this reply, and why it was chosen when routing is on.
+    model: Optional[str] = None
+    route_reason: Optional[str] = None
+    #: What the model reasoned before answering, kept out of ``content``, and
+    #: for how many seconds, when it was timed.
+    reasoning: Optional[str] = None
+    reasoning_seconds: Optional[float] = None
 
 
 class ChatResponse(BaseModel):
@@ -155,6 +182,7 @@ class SessionSummary(BaseModel):
     message_count: int = 0
     created_at: float = 0.0  # epoch seconds
     updated_at: float = 0.0  # epoch seconds
+    project_id: Optional[str] = None
 
 
 class SessionListResponse(BaseModel):
@@ -204,6 +232,13 @@ class SettingsResponse(BaseModel):
     anthropic_key_set: bool = False
     openai_key_masked: str = ""
     anthropic_key_masked: str = ""
+    gemini_key_set: bool = False
+    gemini_key_masked: str = ""
+    #: Automatic model routing (Ollama only): simple turns to ``light_model``,
+    #: the rest to ``heavy_model``. An empty light model means none is installed.
+    routing_enabled: bool = False
+    light_model: str = ""
+    heavy_model: str = ""
 
 
 class SettingsUpdate(BaseModel):
@@ -215,6 +250,10 @@ class SettingsUpdate(BaseModel):
     ollama_base_url: Optional[str] = None
     openai_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
+    gemini_api_key: Optional[str] = None
+    routing_enabled: Optional[bool] = None
+    light_model: Optional[str] = Field(None, max_length=200)
+    heavy_model: Optional[str] = Field(None, max_length=200)
 
 
 class OllamaStatusResponse(BaseModel):
@@ -240,6 +279,8 @@ class OllamaCatalogModel(BaseModel):
     provider: str = "Ollama (local)"
     size_gb: float = 0.0
     downloaded: bool = False
+    fits: Optional[bool] = None
+    recommended: bool = False
 
 
 class OllamaCatalogResponse(BaseModel):
@@ -257,7 +298,7 @@ class OllamaPullRequest(BaseModel):
 class ProviderTestRequest(BaseModel):
     """Validate an API key and list available models."""
 
-    provider: str = Field(..., description="openai | anthropic")
+    provider: str = Field(..., description="openai | anthropic | gemini")
     api_key: Optional[str] = Field(
         None, description="If omitted, the already-stored key for this provider is used."
     )
@@ -391,91 +432,36 @@ class SystemMetricsResponse(BaseModel):
     process: Optional[ProcessMetrics] = None
 
 
-# ── Memory schemas ───────────────────────────────────────────
-
-class FactResponse(BaseModel):
-    """A single memory fact."""
-
-    id: Optional[int] = None
-    key: str
-    value: str
-    source_session: Optional[str] = None
-    confidence: float = 1.0
-    updated_at: Optional[str] = None
-
-
-class FactListResponse(BaseModel):
-    """List of stored memory facts."""
-
-    facts: List[FactResponse] = Field(default_factory=list)
-    count: int = 0
-
-
-class EpisodeResponse(BaseModel):
-    """A single episodic memory record."""
-
-    id: Optional[int] = None
-    session_id: str
-    summary: str
-    key_topics: List[str] = Field(default_factory=list)
-    message_count: int = 0
-    created_at: Optional[str] = None
-
-
-class EpisodeListResponse(BaseModel):
-    """List of episodic memory records."""
-
-    episodes: List[EpisodeResponse] = Field(default_factory=list)
-    count: int = 0
-
-
-class MemoryClearResponse(BaseModel):
-    """Result of a memory clear operation."""
-
-    deleted_count: int = 0
-    message: str = ""
-
-
-# ── Document schemas ─────────────────────────────────────────
-
-class DocumentResponse(BaseModel):
-    """Metadata for an uploaded document."""
-
-    id: str
-    name: str
-    file_type: str
-    size_bytes: int
-    chunk_count: int = 0
-    status: str = "pending"
-    error_message: Optional[str] = None
-    created_at: Optional[str] = None
-    updated_at: Optional[str] = None
-
-
-class DocumentListResponse(BaseModel):
-    """List of documents in the knowledge base."""
-
-    documents: List[DocumentResponse] = Field(default_factory=list)
-    count: int = 0
-
-
-class DocumentDeleteResponse(BaseModel):
-    """Result of a document deletion."""
-
-    deleted: bool = False
-    message: str = ""
-
 
 # ── Scheduler schemas ────────────────────────────────────────
+#
+# A task says when it runs with a plain ``schedule`` (what the UI and the chat
+# use) or, as before, with raw APScheduler ``trigger_type``/``trigger_args``.
+# Responses always carry both, plus the schedule in words and the next run.
+
+from pydantic import model_validator  # noqa: E402
+
+from scheduler.schedule import Schedule  # noqa: E402
+
 
 class ScheduledTaskCreate(BaseModel):
     """Request to create a new scheduled task."""
 
     name: str = Field(..., min_length=1, max_length=200, description="Task name")
     prompt: str = Field(..., min_length=1, description="Prompt sent to the NOVA agent")
-    trigger_type: str = Field(..., pattern=r"^(cron|interval)$", description="'cron' or 'interval'")
-    trigger_args: Dict[str, Any] = Field(..., description="APScheduler trigger kwargs")
+    schedule: Optional[Schedule] = Field(None, description="Plain schedule; preferred over the trigger fields")
+    timezone: Optional[str] = Field(
+        None, description="IANA time zone of the schedule; defaults to the machine's zone"
+    )
+    trigger_type: Optional[str] = Field(None, pattern=r"^(cron|interval)$", description="'cron' or 'interval'")
+    trigger_args: Optional[Dict[str, Any]] = Field(None, description="APScheduler trigger kwargs")
     enabled: bool = Field(default=True, description="Whether the task is active")
+
+    @model_validator(mode="after")
+    def _needs_a_when(self) -> "ScheduledTaskCreate":
+        if self.schedule is None and (self.trigger_type is None or self.trigger_args is None):
+            raise ValueError("give a schedule, or both trigger_type and trigger_args")
+        return self
 
 
 class ScheduledTaskUpdate(BaseModel):
@@ -483,6 +469,8 @@ class ScheduledTaskUpdate(BaseModel):
 
     name: Optional[str] = Field(None, min_length=1, max_length=200)
     prompt: Optional[str] = Field(None, min_length=1)
+    schedule: Optional[Schedule] = None
+    timezone: Optional[str] = None
     trigger_type: Optional[str] = Field(None, pattern=r"^(cron|interval)$")
     trigger_args: Optional[Dict[str, Any]] = None
     enabled: Optional[bool] = None
@@ -496,10 +484,19 @@ class ScheduledTaskResponse(BaseModel):
     prompt: str
     trigger_type: str
     trigger_args: Dict[str, Any]
+    #: The plain schedule; ``None`` when old trigger arguments say more than
+    #: a plain schedule can (the UI shows those as a custom schedule).
+    schedule: Optional[Dict[str, Any]] = None
+    #: The schedule in words, e.g. "Every Friday at 09:00".
+    human: str = ""
+    timezone: Optional[str] = None
     enabled: bool = True
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
     last_run_at: Optional[str] = None
+    #: Next firing as an ISO date-time; ``None`` when disabled or finished.
+    next_run: Optional[str] = None
+    #: Same value as ``next_run``, under the name older clients read.
     next_run_at: Optional[str] = None
 
 
@@ -519,6 +516,12 @@ class TaskExecutionResponse(BaseModel):
     finished_at: Optional[str] = None
     duration_seconds: Optional[float] = None
     status: str = "running"
+    #: ``True``/``False`` once the run has ended, ``None`` while it is running.
+    succeeded: Optional[bool] = None
+    #: The answer, shortened for a list. ``result_summary`` has the long form.
+    result: Optional[str] = None
+    #: Why it failed, in plain language. ``error`` keeps the raw text.
+    failure_reason: Optional[str] = None
     result_summary: Optional[str] = None
     error: Optional[str] = None
     tokens_used: Optional[int] = None
@@ -529,6 +532,41 @@ class TaskExecutionListResponse(BaseModel):
 
     executions: List[TaskExecutionResponse] = Field(default_factory=list)
     count: int = 0
+
+
+class ScheduleParseRequest(BaseModel):
+    """A sentence to turn into an automation ("every Friday at 9 check the invoices")."""
+
+    text: str = Field(..., min_length=1, max_length=1000)
+    timezone: Optional[str] = Field(None, description="IANA time zone; defaults to the machine's zone")
+    lang: Optional[str] = Field(None, description="'en' or 'es' for the wording; defaults to the sentence's language")
+
+
+class ScheduleParseResponse(BaseModel):
+    """What NOVA understood, for the user to confirm before a task is created."""
+
+    name: str
+    prompt: str
+    schedule: Dict[str, Any]
+    human: str
+
+
+class ScheduleTemplate(BaseModel):
+    """A ready-made automation the user can start from."""
+
+    id: str
+    name: str
+    prompt: str
+    schedule: Dict[str, Any]
+    human: str
+    #: The connection it needs ("google", "microsoft"), or ``None``.
+    requires: Optional[str] = None
+
+
+class ScheduleTemplateListResponse(BaseModel):
+    """The built-in automation templates."""
+
+    templates: List[ScheduleTemplate] = Field(default_factory=list)
 
 
 # ── GitHub Roadmap ──────────────────────────────────────

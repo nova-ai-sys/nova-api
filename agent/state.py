@@ -1,6 +1,5 @@
 """NOVA agent state definition for LangGraph."""
 
-import operator
 from typing import Annotated, Any, Dict, List, Optional, Sequence
 
 from langchain_core.messages import BaseMessage
@@ -18,6 +17,9 @@ class NOVAState(dict):
         "messages": Annotated[Sequence[BaseMessage], add_messages],
         "memory_context": str,
         "knowledge_context": str,
+        # The turn context the agent sent (see agent.nodes.turn_messages),
+        # kept so every call of one turn sends exactly the same text.
+        "turn_context": str,
         "tool_results": List[Dict[str, Any]],
         "iteration_count": int,
         "total_tokens": int,
