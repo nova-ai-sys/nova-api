@@ -66,7 +66,7 @@ class Handler(BaseHTTPRequestHandler):
             result = run_code(
                 code,
                 timeout=timeout,
-                limits={"cpu_seconds": timeout},
+                limits={"cpu_seconds": timeout, "processes": 64},
                 extra_env={"NOVA_WORKSPACE": "/workspace"},
             )
         finally:

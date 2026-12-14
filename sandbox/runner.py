@@ -44,7 +44,11 @@ DEFAULT_LIMITS = {
     # real limit; set a number here only for subprocess mode on Linux.
     "memory_mb": None,
     "file_mb": 50,
-    "processes": 64,
+    # Off by default too: RLIMIT_NPROC counts every process and thread the
+    # user already runs, on Linux as on macOS, so on a desktop or a CI runner
+    # any useful value stops the code from starting a single child. The
+    # sandbox container sets it, where its user runs nothing else.
+    "processes": None,
 }
 
 # Applied inside the child, as its first statements. Soft and hard limits are
@@ -264,8 +268,9 @@ def run_code(
     rlimits = [
         ("RLIMIT_CPU", int(lim["cpu_seconds"]) + 1),
         ("RLIMIT_FSIZE", int(lim["file_mb"]) * 1024 * 1024),
-        ("RLIMIT_NPROC", int(lim["processes"])),
     ]
+    if lim["processes"]:
+        rlimits.append(("RLIMIT_NPROC", int(lim["processes"])))
     if lim["memory_mb"]:
         rlimits.append(("RLIMIT_AS", int(lim["memory_mb"]) * 1024 * 1024))
     if _on_windows():
