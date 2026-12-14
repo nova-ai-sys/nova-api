@@ -21,12 +21,19 @@ Two routers, mounted differently on purpose:
     reason as the card: the URL a peer reads from the card must be the URL it
     can post to.
 
+Inbound tasks need a bearer token: ``NOVA_A2A_TOKEN`` on this side, sent by
+the peer as ``Authorization: Bearer <token>``. Without it the endpoint is
+off (403): a task runs NOVA's whole agent, with the user's connected
+accounts, so nobody may hand it work just by reaching the port.
+
 Only ``message/send`` is served. ``message/stream`` is the natural follow-up
 and would let a caller watch NOVA's own agents work, the way its UI does.
 """
 
 from __future__ import annotations
 
+import hmac
+import os
 import re
 import uuid
 from typing import Any, Dict
@@ -69,6 +76,27 @@ def _text_of_message(message: Dict[str, Any]) -> str:
     return "\n".join(chunk for chunk in chunks if chunk).strip()
 
 
+def _check_token(request: Request) -> JSONResponse | None:
+    """``None`` when the caller may send a task, else the refusal to return."""
+    expected = os.getenv("NOVA_A2A_TOKEN", "").strip()
+    if not expected:
+        return JSONResponse(
+            {"detail": "Inbound A2A is disabled on this NOVA. Set NOVA_A2A_TOKEN "
+                       "to accept tasks from other agents."},
+            status_code=403,
+        )
+    scheme, _, given = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(
+        given.strip().encode(), expected.encode()
+    ):
+        return JSONResponse(
+            {"detail": "A valid bearer token is required."},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return None
+
+
 @well_known_router.get(WELL_KNOWN_PATH, summary="NOVA's public A2A Agent Card")
 async def agent_card() -> JSONResponse:
     """Serve the Agent Card that describes this deployment.
@@ -94,6 +122,10 @@ async def a2a_rpc(request: Request) -> JSONResponse:
     ``contextId`` the protocol provides, so a peer can hold a multi-turn
     conversation without its context leaking into anyone else's.
     """
+    refusal = _check_token(request)
+    if refusal is not None:
+        return refusal
+
     try:
         payload = await request.json()
     except Exception:
