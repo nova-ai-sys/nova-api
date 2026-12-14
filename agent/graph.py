@@ -106,10 +106,11 @@ def get_tools() -> List[BaseTool]:
     ]
 
     # Conditionally add code executor
-    from tools.code_executor import execute_python, is_enabled
+    from tools.code_executor import is_enabled, tool_for_mode
 
     if is_enabled():
-        local.append(execute_python)
+        # Its description says where the code runs in the active mode.
+        local.append(tool_for_mode())
 
     # Cards that ask the user something in the chat. Always here so the tool
     # node can run them; ``agent_node`` leaves them out of turns nobody is

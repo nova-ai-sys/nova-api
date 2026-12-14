@@ -153,8 +153,9 @@ def execute_python(code: str) -> str:
     - You need a calculation that needs real code, not just arithmetic
     - You need to analyse data in a file from the user's workspace
 
-    The code runs in an isolated environment without network access. numpy,
-    pandas, matplotlib, scipy and openpyxl are available. The user's
+    Where the code runs, and what it can reach, depends on NOVA's settings:
+    see the last line of this description. numpy, pandas, matplotlib, scipy
+    and openpyxl are available. The user's
     workspace is readable at the path in the NOVA_WORKSPACE environment
     variable when it is set. Print whatever you want to see. If execution
     fails, read the error and send corrected code.
@@ -208,3 +209,40 @@ async def _run_confirmed(code: str) -> str:
 
 
 actions.register(CONFIRM_TOOL, _run_confirmed)
+
+
+def where_it_runs(mode: str | None = None) -> str:
+    """One true sentence, for the model, on where ``mode`` runs the code."""
+    mode = mode or get_mode()
+    if mode == "sandbox":
+        return "Where it runs: NOVA's sandbox container, isolated from this computer, with no network access."
+    if mode == "seatbelt":
+        return (
+            "Where it runs: this computer, inside macOS's sandbox: no network access "
+            "and no access to the user's home folder beyond the workspace."
+        )
+    if mode == "subprocess":
+        if needs_confirmation(mode):
+            return (
+                "Where it runs: directly on the user's computer, with its network and "
+                "files, and only after the user confirms it in the chat."
+            )
+        return "Where it runs: directly on the user's computer, with its network and files."
+    return "Code execution is disabled."
+
+
+_tools_by_mode: dict[tuple[str, bool], object] = {}
+
+
+def tool_for_mode():
+    """``execute_python`` with its description ending in :func:`where_it_runs`.
+
+    One object per mode, so the schemas the model is sent stay byte for byte
+    the same between turns (see ``agent.nodes.turn_messages``).
+    """
+    mode = get_mode()
+    key = (mode, needs_confirmation(mode))
+    if key not in _tools_by_mode:
+        description = f"{execute_python.description}\n\n{where_it_runs(mode)}"
+        _tools_by_mode[key] = execute_python.model_copy(update={"description": description})
+    return _tools_by_mode[key]
