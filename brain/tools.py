@@ -26,7 +26,9 @@ logger = structlog.stdlib.get_logger(__name__)
 
 REMEMBER = "remember"
 SAVE_FILE = "save_file_to_memory"
-CHAT_ONLY = frozenset({REMEMBER, SAVE_FILE})
+FIND_TO_FORGET = "find_to_forget"
+FORGET = "forget"
+CHAT_ONLY = frozenset({REMEMBER, SAVE_FILE, FIND_TO_FORGET, FORGET})
 
 _NOT_IN_CHAT = "NOT_AVAILABLE_HERE: memory can only be changed while chatting with the user."
 _FILES_MARK = "[Attached files]\n"
@@ -158,4 +160,199 @@ async def save_file_to_memory(file_name: str, title: str = "") -> str:
     )
 
 
-TOOLS = [remember, save_file_to_memory]
+# ── Forgetting ───────────────────────────────────────────────────────
+#
+# "Forget that" has to remove the thing from every place NOVA could bring it
+# back from: the profile, its archive, the topic memories, the write-ups of
+# conversations and saved files. Finding it is a matter of judgement, so it
+# takes two steps: ``find_to_forget`` lists the lines that look like it, the
+# model picks the ones that really are it, and ``forget`` deletes exactly
+# those. The model never names a file or a line itself, only an id this turn
+# handed out, so it cannot delete anything it was not shown.
+
+_STOPWORDS = frozenset(
+    """que con por para una uno unos unas los las del como pero mas este esta esto
+    eso esa ese ellos ellas sus mis tus nuestro nuestra olvida olvidate olvides
+    olvidar borra borrar elimina eliminar quita quitar sobre todo algo dije dicho
+    the and that this with for from about forget delete remove what told said
+    you your yours mine have has had was were are not any all lo le les me te se
+    mi tu su es son fue era hay muy ya de el la en un al si no ha he yo is to of in on it at""".split()
+)
+_ACCENTS = str.maketrans("áéíóúüñàèìòù", "aeiouunaeiou")
+_MAX_CANDIDATES = 15
+#: Ids handed out by find_to_forget, per chat: id → (note path, line or None
+#: for the whole note).
+_offered: dict[str, dict[str, tuple[str, str | None]]] = {}
+
+
+def _stems(text: str) -> set[str]:
+    words = re.findall(r"\w+", text.lower().translate(_ACCENTS))
+    return {w[:5] for w in words if len(w) >= 2 and w not in _STOPWORDS and not w.isdigit()}
+
+
+def _forgotten_file():
+    from brain.paths import index_root
+
+    return index_root() / "forgotten.json"
+
+
+def _forgotten() -> set[str]:
+    """Fingerprints of what the user had NOVA forget. Never the text itself."""
+    import json
+
+    try:
+        data = json.loads(_forgotten_file().read_text(encoding="utf-8"))
+        return set(data) if isinstance(data, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _fingerprint(line: str) -> str:
+    import hashlib
+
+    from brain.writer import _norm
+
+    return hashlib.sha256(_norm(line).encode("utf-8")).hexdigest()[:24]
+
+
+def _record_forgotten(lines: list[str]) -> None:
+    import json
+
+    known = _forgotten() | {_fingerprint(line) for line in lines if line.strip()}
+    path = _forgotten_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sorted(known)), encoding="utf-8")
+
+
+def was_forgotten(line: str) -> bool:
+    """True if the user had NOVA forget this line: the writer must not bring it back."""
+    known = _forgotten()
+    return bool(known) and _fingerprint(line) in known
+
+
+def _forgettable(note: Note) -> bool:
+    # Documents belong to a project's files and are removed there; the
+    # project's own page is its description, not something NOVA learnt.
+    return note.type not in (NoteType.DOCUMENT, NoteType.PROJECT)
+
+
+def _content_lines(body: str) -> list[str]:
+    out = []
+    for line in body.splitlines():
+        text = line.strip()
+        if not text or text.startswith("#") or text.startswith("<!--") or text == "---":
+            continue
+        out.append(line)
+    return out
+
+
+@tool
+async def find_to_forget(what: str) -> str:
+    """First step when the user asks you to forget something ("forget that…",
+    "olvida que…", "borra de tu memoria…"). `what` is what they want forgotten,
+    in a few plain words. Returns the lines of your memory that may be it, each
+    with an id. Then call forget with the ids of the lines that really are
+    what the user meant, and only those.
+    """
+    if not _in_chat():
+        return _NOT_IN_CHAT
+    wanted = _stems(str(what))
+    if not wanted:
+        return "NOTHING_FOUND: say in a few plain words what should be forgotten, and call this again."
+    project = current_project.get()
+    vault = get_vault()
+
+    scored: list[tuple[float, str, str | None, str]] = []
+    for note in vault.notes():
+        if note.project and note.project != project:
+            continue  # another project's memory is out of this chat's reach
+        if not _forgettable(note):
+            continue
+        title_hits = len(wanted & _stems(note.title)) / len(wanted)
+        if note.type is NoteType.CONTEXT and title_hits >= 0.5:
+            scored.append((1.0 + title_hits, note.path, None, f"the whole saved note '{note.title}'"))
+        for line in _content_lines(note.body):
+            hits = len(wanted & _stems(line)) / len(wanted)
+            if hits >= 0.5 or (hits > 0 and len(wanted) <= 2):
+                scored.append((hits, note.path, line, line.strip()))
+
+    scored.sort(key=lambda item: -item[0])
+    offered: dict[str, tuple[str, str | None]] = {}
+    shown: list[str] = []
+    for score, path, line, label in scored[:_MAX_CANDIDATES]:
+        key = f"F{len(offered) + 1}"
+        offered[key] = (path, line)
+        shown.append(f"{key} [{path}] {label[:300]}")
+    _offered[actions.current_session.get() or ""] = offered
+    if not shown:
+        return (
+            "NOTHING_FOUND: nothing in your memory matches. Tell the user you had "
+            "nothing stored about it, or call this again with other words."
+        )
+    return (
+        "CANDIDATES (not deleted yet). Call forget with the ids of the lines that are "
+        "what the user wants forgotten; leave out the ones about something else:\n"
+        + "\n".join(shown)
+    )
+
+
+@tool
+async def forget(ids: list[str]) -> str:
+    """Second step of forgetting: delete from your memory the lines
+    find_to_forget listed under these ids (e.g. ["F1", "F3"]). Only after it
+    returns FORGOTTEN may you tell the user it is forgotten.
+    """
+    if not _in_chat():
+        return _NOT_IN_CHAT
+    offered = _offered.get(actions.current_session.get() or "", {})
+    chosen = [offered[i] for i in dict.fromkeys(str(i).strip().upper() for i in ids or []) if i in offered]
+    if not chosen:
+        return "NOT_FORGOTTEN: those ids were not offered in this chat. Call find_to_forget first."
+
+    vault = get_vault()
+    by_path: dict[str, list[str]] = {}
+    whole: list[str] = []
+    for path, line in chosen:
+        if line is None:
+            whole.append(path)
+        else:
+            by_path.setdefault(path, []).append(line)
+
+    removed: list[str] = []
+    for path in whole:
+        try:
+            note = vault.read(path)
+            removed.extend(_content_lines(note.body))
+            vault.delete(path)
+        except NoteNotFound:
+            pass
+    for path, lines in by_path.items():
+        if path in whole:
+            continue
+
+        def edit(note: Note, lines=lines) -> None:
+            body = note.body.splitlines()
+            for line in lines:
+                if line in body:
+                    body.remove(line)
+                    removed.append(line)
+            note.body = "\n".join(body).rstrip("\n") + "\n"
+
+        from brain.writer import _write_retrying
+
+        _write_retrying(vault, path, edit)
+
+    _record_forgotten(removed)
+    _offered.pop(actions.current_session.get() or "", None)
+    await get_index().sync()
+    logger.info("forgotten on request", lines=len(removed), notes_deleted=len(whole))
+    if not removed and not whole:
+        return "NOT_FORGOTTEN: those lines had already changed. Call find_to_forget again."
+    return (
+        f"FORGOTTEN: {len(removed)} line(s) removed from {len(by_path) + len(whole)} note(s). "
+        "Tell the user it is forgotten. Words already said in this chat stay in its "
+        "history until they delete the chat."
+    )
+
+
+TOOLS = [remember, save_file_to_memory, find_to_forget, forget]

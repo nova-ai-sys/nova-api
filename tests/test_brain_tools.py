@@ -89,3 +89,71 @@ async def test_memory_tools_refuse_outside_a_chat(vault):
     assert (await tools.remember.ainvoke({"fact": "x is y"})).startswith("NOT_AVAILABLE_HERE")
     assert (await tools.save_file_to_memory.ainvoke({"file_name": "cv.txt"})).startswith("NOT_AVAILABLE_HERE")
     assert "context/cv.md" not in vault.paths()
+
+
+# ── Forgetting ───────────────────────────────────────────────────────
+
+
+def _ids(reply: str, text: str) -> list[str]:
+    return [line.split()[0] for line in reply.splitlines() if text in line]
+
+
+async def test_forgetting_removes_the_fact_from_the_profile_and_memories(vault):
+    actions.current_session.set("chat-1")
+    await tools.remember.ainvoke({"fact": "Su color favorito es el verde"})
+    await tools.remember.ainvoke({"fact": "Vive en Valencia"})
+    vault.write(tools.Note(path="memories/gustos.md", body="# Gustos\n- El color favorito de Robert es el verde\n- Le gusta el café\n").stamp(tools.NoteType.MEMORY))
+
+    found = await tools.find_to_forget.ainvoke({"what": "color favorito"})
+    assert found.startswith("CANDIDATES") and "Valencia" not in found
+    ids = _ids(found, "verde")
+    assert len(ids) == 2
+
+    reply = await tools.forget.ainvoke({"ids": ids})
+    assert reply.startswith("FORGOTTEN: 2 line(s)")
+    assert "verde" not in vault.read("profile.md").body
+    assert "Valencia" in vault.read("profile.md").body
+    gustos = vault.read("memories/gustos.md").body
+    assert "verde" not in gustos and "café" in gustos
+    hits = await service.get_index().search("color favorito verde", k=5, max_distance=2.0)
+    assert not any("verde" in hit.get("text", "") for hit in hits)
+    assert tools.was_forgotten("Su color favorito es el verde")
+    assert not tools.was_forgotten("Vive en Valencia")
+
+
+async def test_forget_only_deletes_what_was_offered_in_this_chat(vault):
+    actions.current_session.set("chat-2")
+    await tools.remember.ainvoke({"fact": "Trabaja en educación"})
+    assert (await tools.forget.ainvoke({"ids": ["F1"]})).startswith("NOT_FORGOTTEN")
+    found = await tools.find_to_forget.ainvoke({"what": "trabajo educación"})
+    actions.current_session.set("another-chat")
+    assert (await tools.forget.ainvoke({"ids": _ids(found, "educación")})).startswith("NOT_FORGOTTEN")
+    assert "educación" in vault.read("profile.md").body
+
+
+async def test_a_saved_file_can_be_forgotten_whole(vault):
+    actions.current_session.set("chat-3")
+    actions.current_message.set(FILE)
+    await tools.save_file_to_memory.ainvoke({"file_name": "cv.txt", "title": "Mi CV"})
+    found = await tools.find_to_forget.ainvoke({"what": "mi CV"})
+    ids = _ids(found, "whole saved note")
+    assert ids
+    assert (await tools.forget.ainvoke({"ids": ids})).startswith("FORGOTTEN")
+    assert not vault.exists("context/mi-cv.md")
+
+
+async def test_nothing_found_and_no_forgetting_outside_a_chat(vault):
+    actions.current_session.set("chat-4")
+    assert (await tools.find_to_forget.ainvoke({"what": "submarino amarillo"})).startswith("NOTHING_FOUND")
+    actions.current_origin.set("automation")
+    assert (await tools.find_to_forget.ainvoke({"what": "algo"})).startswith("NOT_AVAILABLE_HERE")
+    assert (await tools.forget.ainvoke({"ids": ["F1"]})).startswith("NOT_AVAILABLE_HERE")
+
+
+async def test_another_projects_memory_is_not_offered(vault):
+    actions.current_session.set("chat-5")
+    vault.write(tools.Note(path="projects/beta/memories/x.md", body="# X\n- El presupuesto es secreto\n").stamp(tools.NoteType.MEMORY))
+    service.current_project.set("alpha")
+    assert (await tools.find_to_forget.ainvoke({"what": "presupuesto secreto"})).startswith("NOTHING_FOUND")
+    service.current_project.set("beta")
+    assert "presupuesto" in await tools.find_to_forget.ainvoke({"what": "presupuesto secreto"})
