@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import sys
 
 import httpx
 import pytest
 
+from sandbox import runner
 from sandbox.runner import run_code
 from tools import code_executor
 from tools.code_executor import execute_python
@@ -210,3 +212,145 @@ def test_seatbelt_hides_files_outside_the_workspace(monkeypatch, tmp_path):
     out = execute_python.invoke({"code": code})
     assert out.split() == ["shared", "hidden", "home", "hidden", "read-only", "ok"]
     assert not (tmp_path / "written.txt").exists()
+
+
+# --- Windows: no ``resource``, no process groups by signal, a different env ---
+
+
+class _FakeProc:
+    """Stands in for the child so the Windows branch runs on any machine."""
+
+    def __init__(self, *, hang: bool = False):
+        self.pid = 4242
+        self.returncode = None if hang else 0
+        self.hang = hang
+        self.killed = False
+
+    def wait(self, timeout=None):
+        if self.hang and not self.killed and timeout is not None:
+            raise runner.subprocess.TimeoutExpired("python", timeout)
+        if self.returncode is None:
+            self.returncode = 1
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+
+
+def _as_windows(monkeypatch, proc):
+    calls = {"popen": [], "run": []}
+
+    def fake_popen(command, **kwargs):
+        calls["popen"].append((command, kwargs))
+        return proc
+
+    def fake_run(command, **kwargs):
+        calls["run"].append(command)
+        proc.killed = True
+        return runner.subprocess.CompletedProcess(command, 0)
+
+    def no_killpg(*_args):  # pragma: no cover - failing is the assertion
+        raise AssertionError("os.killpg does not exist on Windows")
+
+    monkeypatch.setattr(runner.os, "name", "nt")
+    monkeypatch.setattr(runner.sys, "platform", "win32")
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setattr(runner.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner.os, "killpg", no_killpg)
+    return calls
+
+
+def test_windows_run_uses_a_process_group_and_a_usable_env(monkeypatch):
+    calls = _as_windows(monkeypatch, _FakeProc())
+    python = r"C:\Python313\python.exe"
+    result = run_code("print(1)", timeout=5, python=python)
+
+    assert result.exit_code == 0 and not result.timed_out
+    (command, kwargs), = calls["popen"]
+    assert "start_new_session" not in kwargs
+    assert kwargs["creationflags"] == runner._CREATE_NEW_PROCESS_GROUP
+    env = kwargs["env"]
+    assert env["SYSTEMROOT"] == r"C:\Windows"
+    assert env["PATH"].split(";")[0] == os.path.dirname(os.path.abspath(python))
+    assert "/usr/bin" not in env["PATH"]
+    assert env["TEMP"] == env["TMP"] == kwargs["cwd"]
+    # No resource limits are passed to a prelude that could not apply them.
+    assert "RLIMIT" not in command[-1]
+    # A successful run is not an error, even if the tree is already gone.
+    assert calls["run"][0][:4] == ["taskkill", "/T", "/F", "/PID"]
+
+
+def test_windows_timeout_kills_the_tree(monkeypatch):
+    proc = _FakeProc(hang=True)
+    calls = _as_windows(monkeypatch, proc)
+    result = run_code("while True: pass", timeout=1, python=r"C:\Python313\python.exe")
+
+    assert result.timed_out and result.exit_code is None
+    assert calls["run"] == [["taskkill", "/T", "/F", "/PID", "4242"]]
+    assert proc.killed
+
+
+def test_windows_without_taskkill_falls_back_to_kill(monkeypatch):
+    proc = _FakeProc(hang=True)
+    _as_windows(monkeypatch, proc)
+
+    def no_taskkill(*_args, **_kwargs):
+        raise FileNotFoundError("taskkill")
+
+    monkeypatch.setattr(runner.subprocess, "run", no_taskkill)
+    result = run_code("while True: pass", timeout=1, python=r"C:\Python313\python.exe")
+    assert result.timed_out
+    assert proc.killed
+
+
+def test_prelude_runs_where_there_is_no_resource_module():
+    # Python as on Windows: importing ``resource`` fails, the code still runs.
+    blocker = (
+        "import sys\n"
+        "class _NoResource:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'resource':\n"
+        "            raise ImportError('no resource here')\n"
+        "sys.meta_path.insert(0, _NoResource())\n"
+        "sys.modules.pop('resource', None)\n"
+    )
+    prelude = runner._PRELUDE.format(limits=[("RLIMIT_CPU", 5)])
+    done = runner.subprocess.run(
+        [sys.executable, "-I", "-c", blocker + prelude + "print('ran')"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "ran"
+
+
+# --- what the model is told about where its code runs ---
+
+
+@pytest.mark.parametrize(
+    ("mode", "confirm", "says", "never"),
+    [
+        ("sandbox", "on", "isolated", "user's computer"),
+        ("seatbelt", "on", "no network", "isolated from this computer"),
+        ("subprocess", "on", "after the user confirms", "isolated"),
+        ("subprocess", "off", "with its network and files", "confirms"),
+    ],
+)
+def test_tool_description_is_true_for_the_mode(monkeypatch, mode, confirm, says, never):
+    monkeypatch.setenv("CODE_EXEC_MODE", mode)
+    monkeypatch.setenv("NOVA_CONFIRM_ACTIONS", confirm)
+    monkeypatch.setattr(code_executor, "seatbelt_available", lambda: True)
+    tool = code_executor.tool_for_mode()
+    assert tool.name == "execute_python"
+    last = tool.description.rsplit("\n", 1)[-1]
+    assert says in last and never not in last
+    assert "isolated environment without network" not in tool.description
+    # The same object every turn, so the schemas the model sees do not change.
+    assert code_executor.tool_for_mode() is tool
+
+
+def test_system_prompt_does_not_promise_a_sandbox():
+    from agent import nodes
+
+    line = next(x for x in nodes.SYSTEM_PROMPT.splitlines() if "execute_python" in x)
+    assert "sandbox" not in line and "isolated" not in line

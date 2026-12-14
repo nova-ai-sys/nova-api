@@ -15,9 +15,14 @@ What this file does on its own is *containment of accidents*, not isolation:
   print loop cannot exhaust the parent's memory
 
 Isolation from the machine (no network, no view of the user's files) comes
-from where this runs: the ``sandbox`` container started by docker compose.
-Run on the host through ``CODE_EXEC_MODE=subprocess``, the child still sees
-the host's filesystem and network with the user's permissions.
+from where this runs: the ``sandbox`` container started by docker compose, or
+macOS's own sandbox (``seatbelt`` below). Run on the host through
+``CODE_EXEC_MODE=subprocess``, the child still sees the host's filesystem and
+network with the user's permissions.
+
+On Windows there are no resource limits (``resource`` is POSIX only, and a
+Job Object would need a new dependency): the wall-clock timeout and a
+``taskkill /T`` of the whole process tree are what bound a run there.
 """
 
 from __future__ import annotations
@@ -46,10 +51,14 @@ DEFAULT_LIMITS = {
 # set to the same value, which an unprivileged process can lower but never
 # raise. RLIMIT_AS is not enforced on macOS and RLIMIT_NPROC counts every
 # process the user owns there, so each limit is best-effort and skipped where
-# the platform refuses it; inside the Linux container all four apply.
+# the platform refuses it; inside the Linux container all four apply. Where
+# there is no ``resource`` module (Windows) the prelude does nothing.
 _PRELUDE = """
-import resource as _r
-for _name, _value in {limits!r}:
+try:
+    import resource as _r
+except ImportError:
+    _r = None
+for _name, _value in ({limits!r} if _r is not None else ()):
     _lim = getattr(_r, _name, None)
     if _lim is None:
         continue
@@ -57,7 +66,7 @@ for _name, _value in {limits!r}:
         _r.setrlimit(_lim, (_value, _value))
     except (ValueError, OSError):
         pass
-del _r, _name, _value, _lim
+del _r
 """
 
 # A speed bump for subprocess mode only: it stops the model from casually
@@ -102,6 +111,71 @@ except BaseException as _e:
 #: macOS's built-in sandbox (Seatbelt). Deprecated as a public tool but
 #: shipped with every macOS and used by the system itself; nothing to install.
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+#: Windows' flag for a child that heads its own process group; the constant
+#: only exists in the Windows build of :mod:`subprocess`.
+_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+
+
+def _child_env(workdir: str, python: str) -> dict[str, str]:
+    """The child's whole environment: nothing inherited but what it needs."""
+    env = {
+        "HOME": workdir,
+        "TMPDIR": workdir,
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "MPLBACKEND": "Agg",
+    }
+    if _on_windows():
+        # Without SYSTEMROOT, Python on Windows cannot even seed ``random``
+        # or load its DLLs; the rest keeps temp files inside the run folder.
+        root = os.environ.get("SYSTEMROOT") or os.environ.get("SystemRoot") or r"C:\Windows"
+        py_dir = os.path.dirname(os.path.abspath(python))
+        env.update({
+            "SYSTEMROOT": root,
+            "PATH": ";".join([py_dir, os.path.join(py_dir, "Scripts"),
+                              os.path.join(root, "System32"), root]),
+            "TEMP": workdir,
+            "TMP": workdir,
+            "USERPROFILE": workdir,
+        })
+    else:
+        env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+    return env
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the child and anything it started. Never raises.
+
+    POSIX: the child heads its own session, so its process group is the tree.
+    Windows: ``taskkill /T`` walks the tree from the child's pid; when that
+    is not possible (the child already exited), ``proc.kill()`` is the floor.
+    """
+    if _on_windows():
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def seatbelt_available() -> bool:
@@ -194,7 +268,9 @@ def run_code(
     ]
     if lim["memory_mb"]:
         rlimits.append(("RLIMIT_AS", int(lim["memory_mb"]) * 1024 * 1024))
-    if sys.platform == "darwin":
+    if _on_windows():
+        rlimits = []
+    elif sys.platform == "darwin":
         # NPROC counts every process the user already runs on macOS, so any
         # value low enough to matter stops the child from starting at all.
         rlimits = [r for r in rlimits if r[0] != "RLIMIT_NPROC"]
@@ -209,15 +285,7 @@ def run_code(
 
         out_path = os.path.join(workdir, ".stdout")
         err_path = os.path.join(workdir, ".stderr")
-        env = {
-            "PATH": "/usr/local/bin:/usr/bin:/bin",
-            "HOME": workdir,
-            "TMPDIR": workdir,
-            "PYTHONIOENCODING": "utf-8",
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "MPLBACKEND": "Agg",
-            **(extra_env or {}),
-        }
+        env = {**_child_env(workdir, python), **(extra_env or {})}
 
         with open(out_path, "wb") as out, open(err_path, "wb") as err:
             command = [python, "-I", "-c", prelude + "\n" + _RUN_MAIN]
@@ -228,6 +296,12 @@ def run_code(
                     hidden=list(seatbelt.get("hidden") or []),
                 )
                 command = [SANDBOX_EXEC, "-p", profile, *command]
+            # Its own process group, so the whole tree can be killed at once.
+            group = (
+                {"creationflags": _CREATE_NEW_PROCESS_GROUP}
+                if _on_windows()
+                else {"start_new_session": True}
+            )
             proc = subprocess.Popen(
                 command,
                 cwd=workdir,
@@ -235,24 +309,18 @@ def run_code(
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=err,
-                start_new_session=True,
+                **group,
             )
             timed_out = False
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _kill_tree(proc)
                 proc.wait()
             else:
-                # Anything the code forked and left running dies with it.
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                # Anything the code started and left running dies with it.
+                _kill_tree(proc)
 
         return RunResult(
             stdout=_read_capped(out_path, MAX_OUTPUT_CHARS),
