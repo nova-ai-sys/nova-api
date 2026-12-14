@@ -85,6 +85,23 @@ def _note_in_session(action: dict) -> None:
     routes._persist_session(session_id, session)
 
 
+async def _rewrite_note(action: dict) -> None:
+    """Write the chat up again, so its note says what became of the action.
+
+    The note may have been written while the card still waited: without
+    this it would keep saying the action was only proposed.
+    """
+    session_id = action.get("session_id")
+    if not session_id:
+        return
+    from api import routes
+
+    try:
+        await routes._trigger_memory_extraction(session_id, routes._get_session(session_id))
+    except Exception:  # noqa: BLE001 - the brain is never in the way of an action
+        pass
+
+
 @router.post("/{action_id}/confirm", response_model=ActionResponse)
 async def confirm_action(action_id: str) -> ActionResponse:
     try:
@@ -94,6 +111,7 @@ async def confirm_action(action_id: str) -> ActionResponse:
     except ValueError as exc:
         raise HTTPException(409, str(exc))
     _note_in_session(action)
+    await _rewrite_note(action)
     return _response(action)
 
 
@@ -106,4 +124,5 @@ async def cancel_action(action_id: str) -> ActionResponse:
     except ValueError as exc:
         raise HTTPException(409, str(exc))
     _note_in_session(action)
+    await _rewrite_note(action)
     return _response(action)

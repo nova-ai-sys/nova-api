@@ -99,7 +99,7 @@ async def test_the_write_up_never_runs_on_the_turns_light_model(monkeypatch):
 
     seen = []
 
-    async def remember(session_id, messages, project=None):
+    async def remember(session_id, messages, project=None, **_kwargs):
         seen.append(routing.current_route.get())
 
     monkeypatch.setattr(writer, "WRITE_DELAY", 0)

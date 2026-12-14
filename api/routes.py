@@ -1457,7 +1457,7 @@ async def _trigger_memory_extraction(session_id: str, state: Dict[str, Any]) -> 
     exchange costs one write-up rather than one per message.
     """
     try:
-        from brain import projects, writer
+        from brain import ledger, projects, writer
 
         msg_dicts = [
             {
@@ -1470,7 +1470,10 @@ async def _trigger_memory_extraction(session_id: str, state: Dict[str, Any]) -> 
         if len(msg_dicts) < writer.MIN_MESSAGES:
             return
         project = await projects.session_project(session_id)
-        writer.schedule(session_id, msg_dicts, project.slug if project else None)
+        # What NOVA did, from the tool calls, so the write-up records what
+        # happened rather than what the replies said would happen.
+        done = ledger.from_messages(state.get("messages", []))
+        writer.schedule(session_id, msg_dicts, project.slug if project else None, ledger=done)
     except Exception:
         logger.exception("Memory extraction failed for session %s", session_id)
 
