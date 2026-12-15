@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.0.0-beta.1](https://github.com/nova-ai-sys/nova-api/compare/nova-api-v0.10.0...nova-api-v1.0.0-beta.1) (2026-12-15)
+
+
+### Features
+
+* NOVA 1.0 Beta — brain, review, routines, routing, Drive import and security ([#11](https://github.com/nova-ai-sys/nova-api/issues/11)) ([91c2995](https://github.com/nova-ai-sys/nova-api/commit/91c29958e4e7326f43f0323c1e0252c6a1faeea9))
+* updated README.md ([485785d](https://github.com/nova-ai-sys/nova-api/commit/485785d777a2edba0d7e3d9272ee305d2033c192))
+
+
+### Miscellaneous
+
+* **release:** release 1.0.0-beta.1 ([#17](https://github.com/nova-ai-sys/nova-api/issues/17)) ([ebad485](https://github.com/nova-ai-sys/nova-api/commit/ebad485e0d0f3dc8675e0f7b52afdd5a115ff0fc))
+
 ## [0.10.0](https://github.com/nova-ai-sys/nova-api/compare/nova-api-v0.9.0...nova-api-v0.10.0) (2026-08-25)
 
 
