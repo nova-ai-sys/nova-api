@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.0-beta.1](https://github.com/nova-ai-sys/nova-api/compare/nova-api-v1.0.0-beta.1...nova-api-v1.0.0-beta.1) (2026-12-22)
+
+
+### Miscellaneous
+
+* **deps:** update all dependencies ([#18](https://github.com/nova-ai-sys/nova-api/issues/18)) ([4af3d1c](https://github.com/nova-ai-sys/nova-api/commit/4af3d1cb7c1528769a05f4682994a674a7891a07))
+
 ## [1.0.0-beta.1](https://github.com/nova-ai-sys/nova-api/compare/nova-api-v0.10.0...nova-api-v1.0.0-beta.1) (2026-12-15)
 
 
